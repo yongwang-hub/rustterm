@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
-use crate::model::{AuthMethod, ForwardRule};
+use crate::model::AuthMethod;
 
 const CONFIG_VERSION: u32 = 1;
 const SERVICE_NAME: &str = "RustTerm";
@@ -22,8 +22,6 @@ pub struct SavedProfile {
     pub remember_secret: bool,
     #[serde(default = "default_true")]
     pub auto_reconnect: bool,
-    #[serde(default)]
-    pub forwards: Vec<ForwardRule>,
 }
 
 fn default_true() -> bool {
@@ -70,15 +68,19 @@ impl ConfigStore {
         Self { path }
     }
 
-    pub fn default_path() -> AppResult<Self> {
+    pub fn default_directory() -> AppResult<PathBuf> {
         if let Some(directory) = std::env::var_os("RUSTTERM_CONFIG_DIR") {
-            return Ok(Self::new(PathBuf::from(directory).join("sessions.json")));
+            return Ok(PathBuf::from(directory));
         }
         let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
             .ok_or_else(|| AppError::Config("无法定位应用配置目录".into()))?;
-        Ok(Self::new(base.join("RustTerm").join("sessions.json")))
+        Ok(base.join("RustTerm"))
+    }
+
+    pub fn default_path() -> AppResult<Self> {
+        Ok(Self::new(Self::default_directory()?.join("sessions.json")))
     }
 
     pub fn load(&self) -> AppResult<Vec<SavedProfile>> {
@@ -199,19 +201,11 @@ mod tests {
             private_key_path: None,
             remember_secret: false,
             auto_reconnect: true,
-            forwards: vec![ForwardRule {
-                id: "f1".into(),
-                kind: crate::model::ForwardKind::Local,
-                listen_host: "127.0.0.1".into(),
-                listen_port: 8080,
-                target_host: "127.0.0.1".into(),
-                target_port: 80,
-            }],
         }
     }
 
     #[test]
-    fn config_round_trip_keeps_forwards_and_no_password() {
+    fn config_round_trip_keeps_settings_but_not_password() {
         let directory = std::env::temp_dir().join(format!(
             "rustterm-config-test-{}-{}",
             std::process::id(),
@@ -223,7 +217,7 @@ mod tests {
         let loaded = store.load().unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].host, "example.test");
-        assert_eq!(loaded[0].forwards[0].listen_port, 8080);
+        assert!(loaded[0].auto_reconnect);
         let json = std::fs::read_to_string(&path).unwrap();
         assert!(!json.contains("\"password\":"));
         assert!(!json.contains("\"key_passphrase\":"));

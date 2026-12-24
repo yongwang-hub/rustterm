@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod config;
 mod error;
 mod model;
@@ -13,6 +15,11 @@ use std::fs::File;
 slint::include_modules!();
 
 static MAIN_WINDOW: std::sync::OnceLock<slint::Weak<MainWindow>> = std::sync::OnceLock::new();
+static LOG_FILE_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+pub(crate) fn log_file_path() -> Option<&'static std::path::PathBuf> {
+    LOG_FILE_PATH.get()
+}
 
 pub(crate) fn main_window_handle() -> slint::Weak<MainWindow> {
     MAIN_WINDOW.get().cloned().unwrap_or_default()
@@ -34,7 +41,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let window = MainWindow::new()?;
     let window_handle = window.as_weak();
     let _ = MAIN_WINDOW.set(window_handle.clone());
-    let _controller = ui::AppController::new(window, runtime.handle().clone());
+    let controller = ui::AppController::new(window, runtime.handle().clone());
     let tray_runtime = tray::install();
     log::info!("托盘可用：{}", tray_runtime.is_some());
     let Some(window) = window_handle.upgrade() else {
@@ -48,14 +55,69 @@ fn main() -> Result<(), slint::PlatformError> {
         slint::CloseRequestResponse::HideWindow
     });
     window.show()?;
-    slint::run_event_loop_until_quit()?;
+    controller
+        .borrow()
+        .install_native_file_drop(window.window());
+    log::info!("进入 Slint 事件循环");
+    let event_loop_result = slint::run_event_loop_until_quit();
+    log::info!("Slint 事件循环已结束：{event_loop_result:?}");
+    event_loop_result?;
     window.hide()?;
     Ok(())
 }
 
 fn initialize_logging() {
-    let path = std::env::temp_dir().join("rustterm.log");
-    if let Ok(file) = File::create(path) {
-        let _ = WriteLogger::init(LevelFilter::Info, LogConfig::default(), file);
+    let preferred_path = config::ConfigStore::default_directory()
+        .ok()
+        .map(|directory| directory.join("logs").join("rustterm.log"));
+    let fallback_path = std::env::temp_dir().join("rustterm.log");
+
+    for path in preferred_path
+        .into_iter()
+        .chain(std::iter::once(fallback_path))
+    {
+        if let Some(parent) = path.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                continue;
+            }
+        }
+        let Ok(file) = File::create(&path) else {
+            continue;
+        };
+        if WriteLogger::init(LevelFilter::Info, LogConfig::default(), file).is_ok() {
+            let _ = LOG_FILE_PATH.set(path);
+            break;
+        }
     }
+    if let Some(path) = log_file_path() {
+        log::info!("日志文件：{}", path.display());
+    }
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic_info| {
+        let location = panic_info
+            .location()
+            .map(|location| {
+                format!(
+                    "{}:{}:{}",
+                    location.file(),
+                    location.line(),
+                    location.column()
+                )
+            })
+            .unwrap_or_else(|| "未知位置".into());
+        let message = if let Some(message) = panic_info.payload().downcast_ref::<&str>() {
+            *message
+        } else if let Some(message) = panic_info.payload().downcast_ref::<String>() {
+            message.as_str()
+        } else {
+            "未知 panic"
+        };
+        log::error!("程序 panic：{message}（{location}）");
+        log::error!(
+            "panic 调用栈：{}",
+            std::backtrace::Backtrace::force_capture()
+        );
+        eprintln!("RustTerm panic: {message} at {location}");
+        previous_hook(panic_info);
+    }));
 }

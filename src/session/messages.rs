@@ -6,7 +6,6 @@ pub enum SessionCommand {
     Input(Vec<u8>),
     Resize(TerminalSize),
     Scroll(i32),
-    SetForwards(Vec<crate::model::ForwardRule>),
     Reconnect,
     CancelReconnect,
     Close,
@@ -27,10 +26,6 @@ pub enum SessionEvent {
     Title {
         session_id: SessionId,
         title: String,
-    },
-    ForwardStatus {
-        session_id: SessionId,
-        message: String,
     },
 }
 

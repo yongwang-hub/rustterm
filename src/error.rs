@@ -12,8 +12,8 @@ pub enum AppError {
     Config(String),
     #[error("SFTP 错误：{0}")]
     Sftp(String),
-    #[error("端口转发错误：{0}")]
-    Forward(String),
+    #[error("传输已取消")]
+    Cancelled,
     #[error("IO 错误：{0}")]
     Io(#[from] std::io::Error),
 }

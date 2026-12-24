@@ -8,7 +8,7 @@ use crate::error::{AppError, AppResult};
 use crate::ssh::client::SshHandle;
 
 const SFTP_TIMEOUT: Duration = Duration::from_secs(20);
-const COPY_BUFFER_SIZE: usize = 64 * 1024;
+const COPY_BUFFER_SIZE: usize = 32 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteEntry {
@@ -35,7 +35,11 @@ async fn open_sftp(handle: &SshHandle) -> AppResult<SftpSession> {
         .map_err(|_| AppError::Sftp("请求 SFTP 子系统超时".into()))?
         .map_err(|error| AppError::Sftp(format!("请求 SFTP 子系统失败：{error}")))?;
     let stream = channel.into_stream();
-    tokio::time::timeout(SFTP_TIMEOUT, SftpSession::new(stream))
+    let config = russh_sftp::client::Config {
+        max_concurrent_writes: 1,
+        ..russh_sftp::client::Config::default()
+    };
+    tokio::time::timeout(SFTP_TIMEOUT, SftpSession::new_with_config(stream, config))
         .await
         .map_err(|_| AppError::Sftp("初始化 SFTP 会话超时".into()))?
         .map_err(|error| AppError::Sftp(format!("初始化 SFTP 会话失败：{error}")))
@@ -161,6 +165,32 @@ pub async fn upload<F>(
     handle: &SshHandle,
     local_path: &Path,
     remote_path: &str,
+    on_progress: F,
+) -> AppResult<u64>
+where
+    F: FnMut(u64) + Send,
+{
+    upload_inner(handle, local_path, remote_path, None, on_progress).await
+}
+
+pub async fn upload_cancellable<F>(
+    handle: &SshHandle,
+    local_path: &Path,
+    remote_path: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: F,
+) -> AppResult<u64>
+where
+    F: FnMut(u64) + Send,
+{
+    upload_inner(handle, local_path, remote_path, Some(cancel), on_progress).await
+}
+
+async fn upload_inner<F>(
+    handle: &SshHandle,
+    local_path: &Path,
+    remote_path: &str,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     mut on_progress: F,
 ) -> AppResult<u64>
 where
@@ -170,6 +200,10 @@ where
     if !metadata.is_file() {
         return Err(AppError::Sftp("请选择一个本地文件".into()));
     }
+    log::info!(
+        "开始上传到 {remote_path}，本地文件大小={} 字节",
+        metadata.len()
+    );
     let sftp = open_sftp(handle).await?;
     let mut local_file = tokio::fs::File::open(local_path).await?;
     let flags = russh_sftp::protocol::OpenFlags::CREATE
@@ -183,23 +217,40 @@ where
     let mut buffer = vec![0_u8; COPY_BUFFER_SIZE];
     let mut transferred = 0_u64;
 
-    loop {
-        let count = local_file.read(&mut buffer).await?;
-        if count == 0 {
-            break;
+    let result: AppResult<()> = async {
+        loop {
+            if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(AppError::Cancelled);
+            }
+            let count = local_file.read(&mut buffer).await?;
+            if count == 0 {
+                break;
+            }
+            remote_file.write_all(&buffer[..count]).await.map_err(|error| {
+                AppError::Sftp(format!(
+                    "写入远程文件失败（已提交 {transferred} 字节）：{error}；请检查服务器磁盘空间、inode、账户配额和目录写权限"
+                ))
+            })?;
+            transferred = transferred.saturating_add(count as u64);
+            on_progress(transferred);
         }
         remote_file
-            .write_all(&buffer[..count])
+            .flush()
             .await
-            .map_err(|error| AppError::Sftp(format!("写入远程文件失败：{error}")))?;
-        transferred = transferred.saturating_add(count as u64);
-        on_progress(transferred);
+            .map_err(|error| AppError::Sftp(format!("刷新远程文件失败：{error}")))?;
+        Ok(())
     }
-    remote_file
-        .flush()
-        .await
-        .map_err(|error| AppError::Sftp(format!("刷新远程文件失败：{error}")))?;
+    .await;
+
     let _ = remote_file.close().await;
+    if let Err(error) = result {
+        log::warn!("上传未完成，清理本次新建的远程文件 {remote_path}：{error}");
+        if let Err(cleanup_error) = sftp.remove_file(remote_path).await {
+            log::warn!("清理未完成远程文件失败：{cleanup_error}");
+        }
+        let _ = sftp.close().await;
+        return Err(error);
+    }
     let _ = sftp.close().await;
     Ok(transferred)
 }

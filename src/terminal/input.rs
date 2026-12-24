@@ -9,7 +9,7 @@ pub struct KeyInput {
 impl KeyInput {
     pub fn encode(&self, application_cursor: bool, _bracketed_paste: bool) -> Option<Vec<u8>> {
         let text = &self.text;
-        if text.is_empty() {
+        if text.is_empty() || is_modifier_key(text) {
             return None;
         }
 
@@ -60,6 +60,23 @@ impl KeyInput {
 
         Some(with_alt(special, alt))
     }
+}
+
+fn is_modifier_key(text: &str) -> bool {
+    matches!(
+        single_char(text),
+        Some(
+            '\u{0010}'
+                | '\u{0011}'
+                | '\u{0012}'
+                | '\u{0013}'
+                | '\u{0014}'
+                | '\u{0015}'
+                | '\u{0016}'
+                | '\u{0017}'
+                | '\u{0018}'
+        )
+    )
 }
 
 fn control_key(text: &str) -> Option<Vec<u8>> {

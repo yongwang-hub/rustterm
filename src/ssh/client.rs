@@ -9,20 +9,15 @@ use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 
 use crate::error::{AppError, AppResult};
 use crate::model::{AuthMethod, ConnectionSpec, TerminalSize};
-use crate::ssh::forward::RemoteForwards;
 use crate::ssh::host_key::HostKeyBroker;
 
 pub struct ClientHandler {
     broker: HostKeyBroker,
-    pub remote_forwards: RemoteForwards,
 }
 
 impl ClientHandler {
-    pub fn new(broker: HostKeyBroker, remote_forwards: RemoteForwards) -> Self {
-        Self {
-            broker,
-            remote_forwards,
-        }
+    pub fn new(broker: HostKeyBroker) -> Self {
+        Self { broker }
     }
 }
 
@@ -34,31 +29,6 @@ impl Handler for ClientHandler {
         server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         self.broker.check(server_public_key).await
-    }
-
-    async fn server_channel_open_forwarded_tcpip(
-        &mut self,
-        channel: russh::Channel<russh::client::Msg>,
-        _connected_address: &str,
-        connected_port: u32,
-        _originator_address: &str,
-        _originator_port: u32,
-        reply: russh::client::ChannelOpenHandle,
-        _session: &mut russh::client::Session,
-    ) -> Result<(), Self::Error> {
-        let Some(target) = self.remote_forwards.target(connected_port as u16).await else {
-            reply
-                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
-                .await;
-            return Ok(());
-        };
-        reply.accept().await;
-        tokio::spawn(async move {
-            if let Err(error) = crate::ssh::forward::relay_remote(channel, target).await {
-                log::debug!("远程转发连接结束：{error}");
-            }
-        });
-        Ok(())
     }
 }
 

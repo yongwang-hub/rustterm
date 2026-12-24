@@ -12,39 +12,8 @@ pub enum AuthMethod {
     PrivateKey,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ForwardKind {
-    Local,
-    Remote,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ForwardRule {
-    pub id: String,
-    pub kind: ForwardKind,
-    pub listen_host: String,
-    pub listen_port: u16,
-    pub target_host: String,
-    pub target_port: u16,
-}
-
-impl ForwardRule {
-    pub fn label(&self) -> String {
-        let kind = match self.kind {
-            ForwardKind::Local => "本地",
-            ForwardKind::Remote => "远程",
-        };
-        format!(
-            "{kind} {}:{} → {}:{}",
-            self.listen_host, self.listen_port, self.target_host, self.target_port
-        )
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct ConnectionSpec {
-    pub profile_id: Option<String>,
     pub host: String,
     pub port: u16,
     pub username: String,
@@ -55,7 +24,6 @@ pub struct ConnectionSpec {
     #[allow(dead_code)]
     pub remember_secret: bool,
     pub auto_reconnect: bool,
-    pub forwards: Vec<ForwardRule>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

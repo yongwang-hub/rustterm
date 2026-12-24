@@ -8,7 +8,6 @@ use crate::error::AppResult;
 use crate::model::{SessionId, SessionState, TerminalSize};
 use crate::session::messages::{SessionCommand, SessionEvent};
 use crate::ssh::client::{ClientHandler, SharedSsh, close, connect, open_shell};
-use crate::ssh::forward::{ForwardRuntime, RemoteForwards};
 use crate::ssh::host_key::{HostKeyBroker, HostKeyDecisionRegistry};
 use crate::terminal::TerminalEmulator;
 
@@ -162,7 +161,6 @@ impl SessionWorker {
                 }
             })
         };
-        let remote_forwards = RemoteForwards::default();
         let broker = HostKeyBroker::new(
             self.id,
             self.spec.host.clone(),
@@ -170,7 +168,7 @@ impl SessionWorker {
             host_key_sender,
             self.decisions.clone(),
         );
-        let handler = ClientHandler::new(broker, remote_forwards.clone());
+        let handler = ClientHandler::new(broker);
         // 连接 Future 只需要本次认证信息；不要让它的析构借用整个可变 spec。
         let connect_spec = self.spec.clone();
         let mut connect_future = Box::pin(connect(&connect_spec, handler));
@@ -214,20 +212,6 @@ impl SessionWorker {
         self.reconnect_attempt = 0;
         self.shared_ssh.set(handle.clone()).await;
         emit_state(&self.events, self.id, SessionState::Connected, None).await;
-
-        let mut forwards = ForwardRuntime::new(remote_forwards);
-        let forward_results = forwards.start_all(&handle, &self.spec.forwards).await;
-        for (_, error) in forward_results {
-            if let Some(error) = error {
-                let _ = self
-                    .events
-                    .send(SessionEvent::ForwardStatus {
-                        session_id: self.id,
-                        message: error,
-                    })
-                    .await;
-            }
-        }
 
         let (output_sender, mut output_receiver) = mpsc::channel::<Bytes>(OUTPUT_CAPACITY);
         let reader_task = tokio::spawn(async move {
@@ -295,18 +279,6 @@ impl SessionWorker {
                             emulator.scroll_lines(lines);
                             emit_frame(&self.events, self.id, emulator, true, &mut last_title).await;
                         }
-                        Some(SessionCommand::SetForwards(rules)) => {
-                            let results = forwards.start_all(&handle, &rules).await;
-                            self.spec.forwards = rules;
-                            for (_, error) in results {
-                                if let Some(message) = error {
-                                    let _ = self.events.send(SessionEvent::ForwardStatus {
-                                        session_id: self.id,
-                                        message,
-                                    }).await;
-                                }
-                            }
-                        }
                         Some(SessionCommand::Reconnect | SessionCommand::CancelReconnect) => {}
                         Some(SessionCommand::Close) | None => {
                             user_closed = true;
@@ -351,7 +323,6 @@ impl SessionWorker {
 
         reader_task.abort();
         host_key_forwarder.abort();
-        forwards.stop_all(&handle).await;
         self.shared_ssh.clear().await;
         let _ = writer.close().await;
         close(&handle).await;
@@ -370,7 +341,6 @@ impl SessionWorker {
                     Some(SessionCommand::CancelReconnect) => return WaitResult::Cancel,
                     Some(SessionCommand::Resize(size)) => self.initial_size = size,
                     Some(SessionCommand::Scroll(_)) => {}
-                    Some(SessionCommand::SetForwards(rules)) => self.spec.forwards = rules,
                     _ => {}
                 }
             }
@@ -386,7 +356,6 @@ impl SessionWorker {
                 Some(SessionCommand::SetActive(_))
                 | Some(SessionCommand::Input(_))
                 | Some(SessionCommand::Scroll(_))
-                | Some(SessionCommand::SetForwards(_))
                 | Some(SessionCommand::CancelReconnect) => {}
             }
         }

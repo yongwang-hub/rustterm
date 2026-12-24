@@ -1,7 +1,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use arboard::Clipboard;
@@ -11,8 +12,8 @@ use tokio::sync::mpsc;
 
 use crate::config::{ConfigStore, SavedProfile, SecretKind, SecretStore};
 use crate::model::{
-    AuthMethod, ConnectionSpec, ForwardKind, ForwardRule, HostKeyDecision, HostKeyPrompt,
-    SessionId, SessionState, TerminalLine, TerminalSize, TerminalSnapshot,
+    AuthMethod, ConnectionSpec, HostKeyDecision, HostKeyPrompt, SessionId, SessionState,
+    TerminalLine, TerminalSize, TerminalSnapshot,
 };
 use crate::session::messages::{CommandSender, SessionCommand, SessionEvent};
 use crate::session::worker::SessionWorker;
@@ -21,12 +22,56 @@ use crate::ssh::host_key::HostKeyDecisionRegistry;
 use crate::ssh::sftp::{self, RemoteEntry};
 use crate::terminal::input::{KeyInput, paste_bytes};
 use crate::{
-    ForwardItem, ForwardWindow, MainWindow, RemoteFile, SavedProfileItem, SessionTab, SftpWindow,
-    TerminalSegment as UiSegment,
+    MainWindow, RemoteFile, SavedProfileItem, SessionTab, SftpWindow, TerminalSegment as UiSegment,
+    TransferWindow,
 };
 
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(120);
+const PROFILE_DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
+
+fn is_profile_double_click(
+    previous: Option<(&str, std::time::Instant)>,
+    profile_id: &str,
+    now: std::time::Instant,
+) -> bool {
+    previous.is_some_and(|(previous_id, clicked_at)| {
+        previous_id == profile_id && now.duration_since(clicked_at) <= PROFILE_DOUBLE_CLICK_INTERVAL
+    })
+}
+
+#[cfg(test)]
+mod profile_click_tests {
+    use super::*;
+
+    #[test]
+    fn only_two_recent_clicks_on_the_same_profile_connect() {
+        let now = std::time::Instant::now();
+        let recent = now - Duration::from_millis(120);
+        assert!(is_profile_double_click(
+            Some(("server-a", recent)),
+            "server-a",
+            now
+        ));
+        assert!(!is_profile_double_click(
+            Some(("server-b", recent)),
+            "server-a",
+            now
+        ));
+        assert!(!is_profile_double_click(None, "server-a", now));
+    }
+
+    #[test]
+    fn slow_second_click_starts_a_new_click_sequence() {
+        let now = std::time::Instant::now();
+        let stale = now - PROFILE_DOUBLE_CLICK_INTERVAL - Duration::from_millis(1);
+        assert!(!is_profile_double_click(
+            Some(("server-a", stale)),
+            "server-a",
+            now
+        ));
+    }
+}
 
 struct SessionUi {
     command: CommandSender,
@@ -35,12 +80,30 @@ struct SessionUi {
     target: String,
     snapshot: Option<TerminalSnapshot>,
     rows_model: Rc<VecModel<crate::TerminalLine>>,
-    spec: ConnectionSpec,
     shared_ssh: SharedSsh,
 }
 
 struct PendingHostKey {
     session_id: SessionId,
+}
+
+enum TransferUpdate {
+    FileStarted {
+        index: usize,
+        total: usize,
+        name: String,
+        size: u64,
+    },
+    Progress {
+        transferred: u64,
+        speed: u64,
+    },
+    FileCompleted,
+    QueueFinished {
+        uploaded: usize,
+        failed: Vec<String>,
+        cancelled: bool,
+    },
 }
 
 pub struct AppController {
@@ -63,12 +126,18 @@ pub struct AppController {
     pending_size: Option<(f32, f32)>,
     config_store: ConfigStore,
     profiles: Vec<SavedProfile>,
+    last_profile_click: Option<(String, std::time::Instant)>,
     sftp_window: Option<SftpWindow>,
     sftp_model: Rc<VecModel<RemoteFile>>,
     sftp_generation: AtomicU64,
     sftp_session: Option<SessionId>,
-    forward_window: Option<ForwardWindow>,
-    forward_model: Rc<VecModel<ForwardItem>>,
+    transfer_window: Option<TransferWindow>,
+    transfer_cancel: Option<Arc<AtomicBool>>,
+    transfer_generation: u64,
+    transfer_session: Option<SessionId>,
+    transfer_file_size: u64,
+    native_drag_paths: Vec<std::path::PathBuf>,
+    native_drag_timer: Timer,
 }
 
 impl AppController {
@@ -107,12 +176,18 @@ impl AppController {
             pending_size: None,
             config_store,
             profiles,
+            last_profile_click: None,
             sftp_window: None,
             sftp_model: Rc::new(VecModel::from(Vec::<RemoteFile>::new())),
             sftp_generation: AtomicU64::new(0),
             sftp_session: None,
-            forward_window: None,
-            forward_model: Rc::new(VecModel::from(Vec::<ForwardItem>::new())),
+            transfer_window: None,
+            transfer_cancel: None,
+            transfer_generation: 0,
+            transfer_session: None,
+            transfer_file_size: 0,
+            native_drag_paths: Vec::new(),
+            native_drag_timer: Timer::default(),
         }));
 
         controller.borrow_mut().app_weak = Some(Rc::downgrade(&controller));
@@ -160,30 +235,47 @@ impl AppController {
                 }
             }
         });
+        window.on_can_accept_files(|data| data.has_file_paths());
+        let weak_files = weak.clone();
+        window.on_files_dropped(move |data| {
+            let paths = match data.file_paths() {
+                Ok(paths) => paths.map(std::path::PathBuf::from).collect::<Vec<_>>(),
+                Err(error) => {
+                    log::warn!("读取拖入文件路径失败：{error}");
+                    if let Some(app) = weak_files.upgrade() {
+                        app.borrow()
+                            .window
+                            .set_notice_text(format!("读取拖入文件路径失败：{error}").into());
+                    }
+                    return;
+                }
+            };
+            if let Some(app) = weak_files.upgrade() {
+                app.borrow_mut().upload_dropped_files(paths);
+            }
+        });
         let weak_sftp = weak.clone();
         window.on_sftp_requested(move || {
             if let Some(app) = weak_sftp.upgrade() {
                 app.borrow_mut().open_sftp();
             }
         });
-        let weak_forwards = weak.clone();
-        window.on_forwards_requested(move || {
-            if let Some(app) = weak_forwards.upgrade() {
-                app.borrow_mut().open_forwards();
-            }
-        });
         let weak_load = weak.clone();
         window.on_load_profile(move |id| {
             if let Some(app) = weak_load.upgrade() {
                 let mut app = app.borrow_mut();
-                if let Some(index) = app
-                    .profiles
-                    .iter()
-                    .position(|profile| profile.id == id.as_str())
-                {
+                if let Some(index) = app.profile_index(&id) {
                     app.window.set_selected_profile_id(id);
                     app.load_profile(index);
+                    app.window.set_connect_dialog_visible(true);
+                    app.window.set_form_error("".into());
                 }
+            }
+        });
+        let weak_connect_profile = weak.clone();
+        window.on_connect_profile(move |id| {
+            if let Some(app) = weak_connect_profile.upgrade() {
+                app.borrow_mut().handle_profile_click(&id);
             }
         });
         let weak_delete = weak.clone();
@@ -205,6 +297,32 @@ impl AppController {
             if let Some(app) = weak_cancel.upgrade() {
                 app.borrow().window.set_connect_dialog_visible(false);
                 app.borrow().window.set_form_error("".into());
+            }
+        });
+
+        let weak_logs = weak.clone();
+        window.on_open_log_directory(move || {
+            let Some(app) = weak_logs.upgrade() else {
+                return;
+            };
+            let Some(log_path) = crate::log_file_path() else {
+                app.borrow()
+                    .window
+                    .set_notice_text("日志文件当前不可用".into());
+                return;
+            };
+            let directory = log_path.parent().unwrap_or(log_path);
+            match std::process::Command::new("explorer.exe")
+                .arg(directory)
+                .spawn()
+            {
+                Ok(_) => log::info!("已打开日志目录：{}", directory.display()),
+                Err(error) => {
+                    log::error!("打开日志目录失败：{error}");
+                    app.borrow_mut()
+                        .window
+                        .set_notice_text(format!("无法打开日志目录：{error}").into());
+                }
             }
         });
 
@@ -411,8 +529,68 @@ impl AppController {
     }
 
     fn open_connection_dialog(&mut self) {
+        self.window.set_selected_profile_id("".into());
+        self.window.set_form_profile_name("".into());
+        self.window.set_form_host("127.0.0.1".into());
+        self.window.set_form_port("22".into());
+        self.window.set_form_username("root".into());
+        self.window.set_form_auth_index(0);
+        self.window.set_form_password("".into());
+        self.window.set_form_key_path("".into());
+        self.window.set_form_passphrase("".into());
+        self.window.set_form_save_profile(true);
+        self.window.set_form_remember_secret(false);
+        self.window.set_form_auto_reconnect(true);
         self.window.set_connect_dialog_visible(true);
         self.window.set_form_error("".into());
+    }
+
+    fn profile_index(&self, profile_id: &str) -> Option<usize> {
+        self.profiles
+            .iter()
+            .position(|profile| profile.id == profile_id)
+    }
+
+    fn handle_profile_click(&mut self, profile_id: &str) {
+        let now = std::time::Instant::now();
+        let previous = self
+            .last_profile_click
+            .as_ref()
+            .map(|(id, clicked_at)| (id.as_str(), *clicked_at));
+        let is_double_click = is_profile_double_click(previous, profile_id, now);
+        if is_double_click {
+            self.last_profile_click = None;
+            self.connect_profile(profile_id);
+        } else {
+            self.last_profile_click = Some((profile_id.to_owned(), now));
+        }
+    }
+
+    fn connect_profile(&mut self, profile_id: &str) {
+        let Some(index) = self.profile_index(profile_id) else {
+            return;
+        };
+        let profile = self.profiles[index].clone();
+        self.window
+            .set_selected_profile_id(profile.id.clone().into());
+        self.load_profile(index);
+
+        let missing_password =
+            profile.auth == AuthMethod::Password && self.window.get_form_password().is_empty();
+        let missing_key_path = profile.auth == AuthMethod::PrivateKey
+            && self.window.get_form_key_path().trim().is_empty();
+        if missing_password || missing_key_path {
+            self.window.set_connect_dialog_visible(true);
+            self.window.set_form_error(if missing_password {
+                "该连接未保存密码，请输入密码后连接；也可以勾选保存密码。".into()
+            } else {
+                "请选择该连接使用的 SSH 私钥文件。".into()
+            });
+            return;
+        }
+
+        log::info!("通过左侧已保存配置发起连接：{}", profile.id);
+        self.submit_connection();
     }
 
     fn submit_connection(&mut self) {
@@ -459,15 +637,6 @@ impl AppController {
         let key_passphrase = self.window.get_form_passphrase().to_string();
         let remember_secret = save_profile && self.window.get_form_remember_secret();
         let auto_reconnect = self.window.get_form_auto_reconnect();
-        let forwards = if save_profile {
-            existing_id
-                .as_ref()
-                .and_then(|id| self.profiles.iter().find(|profile| &profile.id == id))
-                .map(|profile| profile.forwards.clone())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
 
         if let Some(id) = &profile_id {
             let profile = SavedProfile {
@@ -484,7 +653,6 @@ impl AppController {
                 },
                 remember_secret,
                 auto_reconnect,
-                forwards: forwards.clone(),
             };
             if let Err(error) = self.upsert_profile(profile) {
                 self.window.set_form_error(error.to_string().into());
@@ -510,7 +678,6 @@ impl AppController {
         }
 
         let spec = ConnectionSpec {
-            profile_id: profile_id.clone(),
             host: host.clone(),
             port,
             username: username.clone(),
@@ -524,7 +691,6 @@ impl AppController {
             key_passphrase: Some(key_passphrase).filter(|value| !value.is_empty()),
             remember_secret,
             auto_reconnect,
-            forwards,
         };
 
         let id = SessionId(self.next_id);
@@ -552,7 +718,6 @@ impl AppController {
                 target: format!("{username}@{host}:{port}"),
                 snapshot: None,
                 rows_model,
-                spec,
                 shared_ssh,
             },
         );
@@ -837,6 +1002,346 @@ impl AppController {
         });
     }
 
+    pub fn install_native_file_drop(&self, slint_window: &slint::Window) {
+        use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+
+        let weak = self.app_weak.clone().unwrap_or_default();
+        slint_window.on_winit_window_event(move |_, event| match event {
+            WindowEvent::HoveredFile(path) => {
+                log::info!("拖放文件进入窗口：{}", path.display());
+                EventResult::PreventDefault
+            }
+            WindowEvent::HoveredFileCancelled => {
+                log::info!("拖放离开窗口");
+                EventResult::PreventDefault
+            }
+            WindowEvent::DroppedFile(path) => {
+                log::info!("收到拖放文件：{}", path.display());
+                if let Some(app) = weak.upgrade() {
+                    let mut app = app.borrow_mut();
+                    app.native_drag_paths.push(path.clone());
+                    app.schedule_native_drop_flush();
+                }
+                EventResult::PreventDefault
+            }
+            _ => EventResult::Propagate,
+        });
+        log::info!("已安装 Windows 原生文件拖放事件处理");
+    }
+
+    fn schedule_native_drop_flush(&mut self) {
+        let weak = self.app_weak.clone().unwrap_or_default();
+        self.native_drag_timer.start(
+            TimerMode::SingleShot,
+            Duration::from_millis(100),
+            move || {
+                let Some(app) = weak.upgrade() else {
+                    return;
+                };
+                let paths = std::mem::take(&mut app.borrow_mut().native_drag_paths);
+                if !paths.is_empty() {
+                    app.borrow_mut().upload_dropped_files(paths);
+                }
+            },
+        );
+    }
+
+    fn upload_dropped_files(&mut self, local_paths: Vec<std::path::PathBuf>) {
+        log::info!("开始处理拖放队列，文件数={}", local_paths.len());
+        if local_paths.is_empty() {
+            return;
+        }
+        if self.transfer_cancel.is_some() {
+            self.window
+                .set_notice_text("当前已有文件传输，请等待完成或取消后再拖入".into());
+            return;
+        }
+        let Some((session_id, ssh)) = self.active_ssh() else {
+            self.window
+                .set_notice_text("请先连接服务器，再拖入文件".into());
+            return;
+        };
+        if !self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|session| session.state == SessionState::Connected)
+        {
+            self.window
+                .set_notice_text("SSH 尚未连接，无法上传文件".into());
+            return;
+        }
+
+        let total = local_paths.len();
+        log::info!("拖放队列属于会话 {session_id:?}，准备显示传输窗口");
+        let window = match &self.transfer_window {
+            Some(window) => window.clone_strong(),
+            None => {
+                let Some(window) = TransferWindow::new().ok() else {
+                    log::error!("创建 TransferWindow 失败");
+                    self.window.set_notice_text("无法创建文件传输窗口".into());
+                    return;
+                };
+                log::info!("TransferWindow 已创建");
+                let weak_cancel = self.app_weak.clone().unwrap_or_default();
+                window.on_cancel_requested(move || {
+                    if let Some(app) = weak_cancel.upgrade() {
+                        app.borrow_mut().cancel_transfer();
+                    }
+                });
+                let weak_close = self.app_weak.clone().unwrap_or_default();
+                window.on_close_requested(move || {
+                    if let Some(app) = weak_close.upgrade() {
+                        app.borrow_mut().close_transfer_window();
+                    }
+                });
+                let weak_native_close = self.app_weak.clone().unwrap_or_default();
+                window.window().on_close_requested(move || {
+                    let Some(app) = weak_native_close.upgrade() else {
+                        return slint::CloseRequestResponse::HideWindow;
+                    };
+                    let cancelling = app.borrow().transfer_cancel.is_some();
+                    if cancelling {
+                        app.borrow_mut().cancel_transfer();
+                        return slint::CloseRequestResponse::KeepWindowShown;
+                    }
+                    app.borrow_mut().close_transfer_window();
+                    slint::CloseRequestResponse::HideWindow
+                });
+                self.transfer_window = Some(window.clone_strong());
+                window
+            }
+        };
+
+        let generation = self.transfer_generation.wrapping_add(1);
+        self.transfer_generation = generation;
+        self.transfer_session = Some(session_id);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.transfer_cancel = Some(cancel.clone());
+        window.set_file_name("".into());
+        window.set_file_size("0 B".into());
+        window.set_transferred_size("0 B".into());
+        window.set_speed_text("0 B/s".into());
+        window.set_progress(0.0);
+        window.set_finished(false);
+        window.set_status_text("正在准备传输…".into());
+        window.set_queue_text(format!("共 {total} 个文件 · 同名文件不会覆盖").into());
+        if let Err(error) = window.show() {
+            log::error!("显示 TransferWindow 失败：{error}");
+        } else {
+            log::info!("TransferWindow 已显示");
+        }
+        window.window().request_redraw();
+        self.window
+            .set_transfer_text(format!("准备上传 {total} 个文件…").into());
+
+        let weak = self.app_weak.clone().unwrap_or_default();
+        let runtime = self.runtime.clone();
+        let (update_sender, mut update_receiver) = mpsc::unbounded_channel();
+        let _ = slint::spawn_local(async move {
+            let mut uploaded = 0_usize;
+            let mut failed = Vec::<String>::new();
+            let mut cancelled = false;
+
+            for (index, local_path) in local_paths.into_iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    cancelled = true;
+                    break;
+                }
+                let file_name = local_path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| local_path.display().to_string());
+                let metadata_path = local_path.clone();
+                let file_size = runtime
+                    .spawn(async move { tokio::fs::metadata(metadata_path).await })
+                    .await
+                    .ok()
+                    .and_then(|result| result.ok())
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0);
+                let _ = update_sender.send(TransferUpdate::FileStarted {
+                    index: index + 1,
+                    total,
+                    name: file_name.clone(),
+                    size: file_size,
+                });
+
+                let Some(handle) = ssh.get().await else {
+                    failed.push(format!("{file_name}：SSH 尚未连接"));
+                    continue;
+                };
+                let remote_path = match sftp::default_upload_remote_path(".", &local_path) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        failed.push(format!("{file_name}：{error}"));
+                        continue;
+                    }
+                };
+                let task_cancel = cancel.clone();
+                let progress_sender = update_sender.clone();
+                let task_path = local_path.clone();
+                let result = runtime
+                    .spawn(async move {
+                        let mut last_time = std::time::Instant::now();
+                        let mut last_bytes = 0_u64;
+                        sftp::upload_cancellable(
+                            &handle,
+                            &task_path,
+                            &remote_path,
+                            &task_cancel,
+                            move |transferred| {
+                                let now = std::time::Instant::now();
+                                let elapsed = now.duration_since(last_time).as_secs_f64();
+                                if elapsed >= 0.1 {
+                                    let speed =
+                                        ((transferred - last_bytes) as f64 / elapsed) as u64;
+                                    last_time = now;
+                                    last_bytes = transferred;
+                                    let _ = progress_sender
+                                        .send(TransferUpdate::Progress { transferred, speed });
+                                }
+                            },
+                        )
+                        .await
+                    })
+                    .await;
+
+                match result {
+                    Ok(Ok(_)) => {
+                        uploaded += 1;
+                        let _ = update_sender.send(TransferUpdate::FileCompleted);
+                    }
+                    Ok(Err(error)) if matches!(error, crate::error::AppError::Cancelled) => {
+                        cancelled = true;
+                        break;
+                    }
+                    Ok(Err(error)) => failed.push(format!("{file_name}：{error}")),
+                    Err(error) => failed.push(format!("{file_name}：上传任务失败：{error}")),
+                }
+            }
+
+            let _ = update_sender.send(TransferUpdate::QueueFinished {
+                uploaded,
+                failed,
+                cancelled,
+            });
+        });
+
+        let weak_updates = weak;
+        let _ = slint::spawn_local(async move {
+            while let Some(update) = update_receiver.recv().await {
+                let Some(app) = weak_updates.upgrade() else {
+                    break;
+                };
+                let mut app = app.borrow_mut();
+                app.handle_transfer_update(generation, update);
+            }
+        });
+    }
+
+    fn handle_transfer_update(&mut self, generation: u64, update: TransferUpdate) {
+        if self.transfer_generation != generation {
+            return;
+        }
+        let Some(window) = self
+            .transfer_window
+            .as_ref()
+            .map(|window| window.clone_strong())
+        else {
+            return;
+        };
+        match update {
+            TransferUpdate::FileStarted {
+                index,
+                total,
+                name,
+                size,
+            } => {
+                self.transfer_file_size = size;
+                window.set_file_name(name.clone().into());
+                window.set_file_size(format_bytes(size).into());
+                window.set_transferred_size("0 B".into());
+                window.set_speed_text("0 B/s".into());
+                window.set_progress(0.0);
+                window.set_finished(false);
+                window.set_status_text(format!("正在上传 {name}").into());
+                window.set_queue_text(
+                    format!("第 {index} 个，共 {total} 个 · 目标：服务器主目录").into(),
+                );
+                if self.active == self.transfer_session {
+                    self.window
+                        .set_transfer_text(format!("上传 {index}/{total}：{name}").into());
+                }
+            }
+            TransferUpdate::Progress { transferred, speed } => {
+                window.set_transferred_size(format_bytes(transferred).into());
+                window.set_speed_text(format!("{}/s", format_bytes(speed)).into());
+                if self.transfer_file_size > 0 {
+                    window.set_progress(
+                        (transferred as f32 / self.transfer_file_size as f32).clamp(0.0, 1.0),
+                    );
+                }
+            }
+            TransferUpdate::FileCompleted => {
+                window.set_transferred_size(format_bytes(self.transfer_file_size).into());
+                window.set_progress(1.0);
+                window.set_speed_text("完成".into());
+                window.set_status_text("当前文件上传完成".into());
+            }
+            TransferUpdate::QueueFinished {
+                uploaded,
+                failed,
+                cancelled,
+            } => {
+                self.transfer_cancel = None;
+                window.set_finished(true);
+                let summary = if cancelled {
+                    format!("已取消；完成 {uploaded} 个，失败 {} 个", failed.len())
+                } else if failed.is_empty() {
+                    format!("全部完成：已上传 {uploaded} 个文件")
+                } else {
+                    format!("成功 {uploaded} 个，失败 {} 个", failed.len())
+                };
+                window.set_status_text(summary.clone().into());
+                window.set_queue_text("目标：服务器登录主目录 · 同名文件不会覆盖".into());
+                if self.active == self.transfer_session {
+                    self.window.set_transfer_text(summary.into());
+                }
+                for failure in &failed {
+                    log::warn!("拖放上传失败：{failure}");
+                }
+                if !failed.is_empty() {
+                    self.window.set_notice_text(failed.join("；").into());
+                }
+                let close_when_done = window.get_close_when_done();
+                if failed.is_empty() && !cancelled && close_when_done {
+                    self.close_transfer_window();
+                }
+            }
+        }
+    }
+
+    fn cancel_transfer(&mut self) {
+        if let Some(cancel) = &self.transfer_cancel {
+            cancel.store(true, Ordering::Relaxed);
+            if let Some(window) = &self.transfer_window {
+                window.set_status_text("正在取消，并清理本次未完成的文件…".into());
+            }
+        }
+    }
+
+    fn close_transfer_window(&mut self) {
+        if self.transfer_cancel.is_some() {
+            self.cancel_transfer();
+            return;
+        }
+        self.transfer_generation = self.transfer_generation.wrapping_add(1);
+        self.transfer_session = None;
+        if let Some(window) = self.transfer_window.take() {
+            window.hide().ok();
+        }
+    }
+
     fn choose_download(&mut self, remote_path: String) {
         let Some((session_id, ssh)) = self.active_ssh() else {
             return;
@@ -963,144 +1468,6 @@ impl AppController {
         });
     }
 
-    fn open_forwards(&mut self) {
-        let Some((session_id, _)) = self.active_ssh() else {
-            return;
-        };
-        let rules = self
-            .sessions
-            .get(&session_id)
-            .map(|session| session.spec.forwards.clone())
-            .unwrap_or_default();
-        if let Some(window) = &self.forward_window {
-            window.show().ok();
-            window.window().request_redraw();
-            self.forward_model
-                .set_vec(rules.iter().map(forward_item).collect::<Vec<ForwardItem>>());
-            return;
-        }
-        let Some(window) = ForwardWindow::new().ok() else {
-            return;
-        };
-        window.set_rules(ModelRc::from(self.forward_model.clone()));
-        self.forward_model
-            .set_vec(rules.iter().map(forward_item).collect::<Vec<ForwardItem>>());
-        let Some(weak) = self.app_weak.clone() else {
-            return;
-        };
-        self.forward_window = Some(window.clone_strong());
-        let close = window.clone_strong();
-        let close_weak = weak.clone();
-        window.on_close_requested(move || {
-            close.hide().ok();
-            if let Some(app) = close_weak.upgrade() {
-                app.borrow_mut().forward_window = None;
-            }
-        });
-        let add_weak = weak.clone();
-        window.on_add_requested(move || {
-            if let Some(app) = add_weak.upgrade() {
-                app.borrow_mut().add_forward();
-            }
-        });
-        let delete_weak = weak;
-        window.on_delete_requested(move |id| {
-            if let Some(app) = delete_weak.upgrade() {
-                app.borrow_mut().delete_forward(&id);
-            }
-        });
-        window.show().ok();
-    }
-
-    fn add_forward(&mut self) {
-        let Some(id) = self.active else { return };
-        let rule = {
-            let Some(window) = &self.forward_window else {
-                return;
-            };
-            let parse_port = |text: slint::SharedString| -> Option<u16> {
-                text.trim().parse::<u16>().ok().filter(|port| *port > 0)
-            };
-            let (Some(listen_port), Some(target_port)) = (
-                parse_port(window.get_listen_port()),
-                parse_port(window.get_target_port()),
-            ) else {
-                window.set_status_text("监听端口和目标端口必须是 1–65535".into());
-                return;
-            };
-            let listen_host = window.get_listen_host().trim().to_string();
-            let target_host = window.get_target_host().trim().to_string();
-            if listen_host.is_empty() || target_host.is_empty() {
-                window.set_status_text("监听地址和目标地址不能为空".into());
-                return;
-            }
-            ForwardRule {
-                id: SavedProfile::new_id(),
-                kind: if window.get_kind_index() == 1 {
-                    ForwardKind::Remote
-                } else {
-                    ForwardKind::Local
-                },
-                listen_host,
-                listen_port,
-                target_host,
-                target_port,
-            }
-        };
-        let Some(session) = self.sessions.get_mut(&id) else {
-            return;
-        };
-        session.spec.forwards.push(rule);
-        let rules = session.spec.forwards.clone();
-        let _ = session
-            .command
-            .try_send(SessionCommand::SetForwards(rules.clone()));
-        self.forward_model
-            .set_vec(rules.iter().map(forward_item).collect::<Vec<ForwardItem>>());
-        self.persist_active_profile_forwards(&rules);
-        if let Some(window) = &self.forward_window {
-            window.set_status_text("规则已保存并提交到当前连接".into());
-        }
-    }
-
-    fn delete_forward(&mut self, rule_id: &str) {
-        let Some(id) = self.active else { return };
-        let Some(session) = self.sessions.get_mut(&id) else {
-            return;
-        };
-        session.spec.forwards.retain(|rule| rule.id != rule_id);
-        let rules = session.spec.forwards.clone();
-        let _ = session
-            .command
-            .try_send(SessionCommand::SetForwards(rules.clone()));
-        self.forward_model
-            .set_vec(rules.iter().map(forward_item).collect::<Vec<ForwardItem>>());
-        if let Some(window) = &self.forward_window {
-            window.set_status_text("规则已删除，监听已停止".into());
-        }
-        self.persist_active_profile_forwards(&rules);
-    }
-
-    fn persist_active_profile_forwards(&mut self, rules: &[ForwardRule]) {
-        let Some(profile_id) = self.active.and_then(|id| {
-            self.sessions
-                .get(&id)
-                .and_then(|session| session.spec.profile_id.clone())
-        }) else {
-            return;
-        };
-        if let Some(profile) = self
-            .profiles
-            .iter_mut()
-            .find(|profile| profile.id == profile_id)
-        {
-            profile.forwards = rules.to_vec();
-            if let Err(error) = self.config_store.save(&self.profiles) {
-                self.window.set_notice_text(error.to_string().into());
-            }
-        }
-    }
-
     fn select_session(&mut self, id: SessionId) {
         if self.sessions.contains_key(&id) {
             if let Some(previous) = self.active.and_then(|old| self.sessions.get(&old)) {
@@ -1143,16 +1510,6 @@ impl AppController {
                 let _ = session
                     .command
                     .try_send(SessionCommand::Resize(self.current_terminal_size()));
-                if self.forward_window.is_some() {
-                    self.forward_model.set_vec(
-                        session
-                            .spec
-                            .forwards
-                            .iter()
-                            .map(forward_item)
-                            .collect::<Vec<ForwardItem>>(),
-                    );
-                }
             }
         }
         if self.sftp_window.is_some() {
@@ -1250,21 +1607,6 @@ impl AppController {
                 }
                 SessionEvent::HostKey(prompt) => {
                     self.host_key_queue.push_back(prompt);
-                }
-                SessionEvent::ForwardStatus {
-                    session_id,
-                    message,
-                } => {
-                    let label = self
-                        .sessions
-                        .get(&session_id)
-                        .and_then(|session| {
-                            // 规则可能已在失败后删除，通知中保留会话标签即可。
-                            Some(session.title.clone())
-                        })
-                        .unwrap_or_else(|| format!("会话 {}", session_id.0));
-                    self.window
-                        .set_notice_text(format!("{label}：{message}").into());
                 }
             }
         }
@@ -1473,13 +1815,6 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} MiB", value / (KIB * KIB))
     } else {
         format!("{:.1} GiB", value / (KIB * KIB * KIB))
-    }
-}
-
-fn forward_item(rule: &ForwardRule) -> ForwardItem {
-    ForwardItem {
-        id: rule.id.clone().into(),
-        label: rule.label().into(),
     }
 }
 
