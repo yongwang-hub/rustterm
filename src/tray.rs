@@ -2,6 +2,12 @@ use slint::ComponentHandle;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+/// 托盘图标边长（像素），与构建脚本生成的位图尺寸一致。
+const TRAY_ICON_SIZE: u32 = 32;
+
+/// 构建脚本按 `src/icon.rs` 中的 SVG 渲染出的托盘图标（直通 alpha RGBA）。
+static TRAY_ICON_RGBA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon-32.rgba"));
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     Show,
@@ -22,7 +28,11 @@ pub fn install() -> Option<TrayRuntime> {
         return None;
     }
 
-    let icon = match Icon::from_rgba(terminal_icon_rgba(), 32, 32) {
+    let icon = match Icon::from_rgba(
+        TRAY_ICON_RGBA.to_vec(),
+        TRAY_ICON_SIZE,
+        TRAY_ICON_SIZE,
+    ) {
         Ok(icon) => icon,
         Err(error) => {
             log::warn!("创建托盘图标失败：{error}");
@@ -87,44 +97,4 @@ pub fn install() -> Option<TrayRuntime> {
         _icon: tray,
         _menu: menu,
     })
-}
-
-fn terminal_icon_rgba() -> Vec<u8> {
-    let mut pixels = vec![0_u8; 32 * 32 * 4];
-    for y in 0..32 {
-        for x in 0..32 {
-            let index = (y * 32 + x) * 4;
-            let inside = (4..28).contains(&x) && (6..26).contains(&y);
-            let border = (3..29).contains(&x) && (5..27).contains(&y) && !(4..28).contains(&x)
-                || ((5..27).contains(&y) && !(6..26).contains(&y));
-            let (r, g, b, a) = if inside {
-                (16, 24, 31, 255)
-            } else if border {
-                (76, 168, 190, 255)
-            } else {
-                (0, 0, 0, 0)
-            };
-            pixels[index] = r;
-            pixels[index + 1] = g;
-            pixels[index + 2] = b;
-            pixels[index + 3] = a;
-        }
-    }
-    for (x, y) in [(9, 12), (10, 13), (11, 14), (10, 15), (9, 16)] {
-        paint(&mut pixels, x, y, 126, 224, 190);
-    }
-    for x in 14..22 {
-        paint(&mut pixels, x, 17, 126, 224, 190);
-    }
-    pixels
-}
-
-fn paint(pixels: &mut [u8], x: usize, y: usize, r: u8, g: u8, b: u8) {
-    let index = (y * 32 + x) * 4;
-    if index + 3 < pixels.len() {
-        pixels[index] = r;
-        pixels[index + 1] = g;
-        pixels[index + 2] = b;
-        pixels[index + 3] = 255;
-    }
 }

@@ -2,6 +2,7 @@
 
 mod config;
 mod error;
+mod icon;
 mod model;
 mod session;
 mod ssh;
@@ -39,6 +40,7 @@ fn main() -> Result<(), slint::PlatformError> {
         })?;
 
     let window = MainWindow::new()?;
+    apply_window_icon(&window);
     let window_handle = window.as_weak();
     let _ = MAIN_WINDOW.set(window_handle.clone());
     let controller = ui::AppController::new(window, runtime.handle().clone());
@@ -64,6 +66,14 @@ fn main() -> Result<(), slint::PlatformError> {
     event_loop_result?;
     window.hide()?;
     Ok(())
+}
+
+/// 把代码里定义的矢量图标交给窗口，显示在标题栏与任务栏。
+fn apply_window_icon(window: &MainWindow) {
+    match slint::Image::load_from_svg_data(icon::ICON_SVG.as_bytes()) {
+        Ok(image) => window.set_window_icon(image),
+        Err(error) => log::warn!("加载窗口图标失败：{error}"),
+    }
 }
 
 fn initialize_logging() {
