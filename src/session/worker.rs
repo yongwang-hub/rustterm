@@ -120,7 +120,9 @@ impl SessionWorker {
                     &self.events,
                     self.id,
                     SessionState::Reconnecting,
-                    Some(format!("{delay} 秒后自动重连，可点击“取消重连”")),
+                    Some(format!(
+                        "{delay} 秒后自动重连，可右键会话标签选择“取消重连”"
+                    )),
                 )
                 .await;
                 match self.wait_reconnect(Duration::from_secs(delay)).await {
@@ -134,7 +136,7 @@ impl SessionWorker {
                 &self.events,
                 self.id,
                 SessionState::Disconnected,
-                Some("连接已断开，可点击“重新连接”".into()),
+                Some("连接已断开，可右键会话标签选择“重新连接”".into()),
             )
             .await;
             if !self.wait_manual_reconnect().await {

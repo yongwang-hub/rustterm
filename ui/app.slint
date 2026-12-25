@@ -1,4 +1,4 @@
-import { Button, LineEdit, ComboBox, CheckBox, ListView } from "std-widgets.slint";
+import { ListView } from "std-widgets.slint";
 
 export struct TerminalSegment {
     column: int,
@@ -53,14 +53,26 @@ component DarkCheckBox inherits Rectangle {
             border-width: 1px;
             border-color: root.checked ? #6fb6df : #526573;
 
-            Text {
+            // 对勾用两个旋转的矩形画出来，避免依赖字体里的 ✓ 字形
+            Rectangle {
                 visible: root.checked;
-                text: "✓";
-                color: #ffffff;
-                font-size: 13px;
-                font-weight: 700;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+                width: 5px;
+                height: 2px;
+                x: 4px;
+                y: 10px;
+                border-radius: 1px;
+                background: #ffffff;
+                transform-rotation: 45deg;
+            }
+            Rectangle {
+                visible: root.checked;
+                width: 9px;
+                height: 2px;
+                x: 6.3px;
+                y: 8.3px;
+                border-radius: 1px;
+                background: #ffffff;
+                transform-rotation: -50deg;
             }
         }
 
@@ -79,9 +91,157 @@ component DarkCheckBox inherits Rectangle {
     }
 }
 
+// 深色输入框：替代原生 LineEdit，保持与整体主题一致。
+component DarkInput inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder-text: "";
+    in property <bool> secret: false;
+    in property <bool> numeric: false;
+    in property <bool> monospace: false;
+    callback accepted();
+
+    out property <bool> focused: false;
+
+    preferred-height: 34px;
+    border-radius: 6px;
+    background: #0f1920;
+    border-width: 1px;
+    border-color: root.focused ? #4ca8be : #2a3742;
+
+    Text {
+        visible: root.text == "";
+        text: root.placeholder-text;
+        color: #5c6c78;
+        font-size: 13px;
+        x: 12px;
+        vertical-alignment: center;
+    }
+
+    FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: true;
+        forward-focus: input;
+
+        input := TextInput {
+            x: 12px;
+            width: parent.width - 24px;
+            height: parent.height;
+            color: #e4edf3;
+            font-size: 13px;
+            font-family: root.monospace ? "Cascadia Mono" : "Microsoft YaHei UI";
+            vertical-alignment: center;
+            selection-background-color: #2f6f8a;
+            input-type: root.secret ? InputType.password : root.numeric ? InputType.number : InputType.text;
+            text <=> root.text;
+            accepted => { root.accepted(); }
+            changed has-focus => { root.focused = self.has-focus; }
+        }
+    }
+}
+
+// 深色按钮：替代原生 Button。primary 为强调按钮（连接等主操作）。
+component DarkButton inherits Rectangle {
+    in property <string> text: "";
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    preferred-width: 84px;
+    preferred-height: 32px;
+    border-radius: 6px;
+    background: !root.enabled ? #151d24
+        : root.primary ? (touch.pressed ? #2a7896 : touch.has-hover ? #3699b8 : #2d8ca8)
+        : (touch.pressed ? #1a232b : touch.has-hover ? #202c35 : #171f26);
+    border-width: 1px;
+    border-color: !root.enabled ? #222b33 : root.primary ? #47a8c4 : #2e3c48;
+
+    touch := TouchArea {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    label := Text {
+        text: root.text;
+        color: !root.enabled ? #495661 : root.primary ? #04161d : #c4d0da;
+        font-size: 13px;
+        font-weight: root.primary ? 700 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        width: 100%;
+        height: 100%;
+    }
+}
+
+// 分段选择器：替代原生 ComboBox，目前用于选择认证方式。
+component SegmentedSelector inherits Rectangle {
+    in-out property <int> selected-index: 0;
+
+    preferred-height: 34px;
+    border-radius: 6px;
+    background: #0f1920;
+    border-width: 1px;
+    border-color: #2a3742;
+    clip: true;
+
+    Rectangle {
+        x: root.selected-index * (root.width / 2);
+        width: root.width / 2;
+        height: root.height;
+        border-radius: 6px;
+        background: #1c3b47;
+        border-width: 1px;
+        border-color: #3d8ba4;
+    }
+
+    TouchArea {
+        x: 0;
+        width: root.width / 2;
+        height: 100%;
+        mouse-cursor: pointer;
+        clicked => { root.selected-index = 0; }
+    }
+    TouchArea {
+        x: root.width / 2;
+        width: root.width / 2;
+        height: 100%;
+        mouse-cursor: pointer;
+        clicked => { root.selected-index = 1; }
+    }
+
+    Text {
+        text: "密码";
+        color: root.selected-index == 0 ? #7ee0be : #93a4b0;
+        font-size: 13px;
+        font-weight: root.selected-index == 0 ? 700 : 400;
+        x: 0;
+        width: root.width / 2;
+        height: 100%;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    Text {
+        text: "私钥";
+        color: root.selected-index == 1 ? #7ee0be : #93a4b0;
+        font-size: 13px;
+        font-weight: root.selected-index == 1 ? 700 : 400;
+        x: root.width / 2;
+        width: root.width / 2;
+        height: 100%;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
 export component MainWindow inherits Window {
     title: root.window-title;
+    icon: root.window-icon;
     in property <string> window-title: "RustTerm";
+    /// 由 Rust 侧注入的窗口图标（见 src/icon.rs）。
+    in property <image> window-icon;
     preferred-width: 1180px;
     preferred-height: 760px;
     min-width: 720px;
@@ -133,8 +293,8 @@ export component MainWindow inherits Window {
     in property <string> transfer-text: "";
 
     callback new-session-requested();
-    callback reconnect-requested();
-    callback cancel-reconnect-requested();
+    callback reconnect-requested(int);
+    callback cancel-reconnect-requested(int);
     callback sftp-requested();
     callback load-profile(string);
     callback connect-profile(string);
@@ -163,14 +323,20 @@ export component MainWindow inherits Window {
         background: #0b0f13;
 
         VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
             spacing: 0px;
 
-            HorizontalLayout {
+            Rectangle {
                 vertical-stretch: 1;
-                spacing: 0px;
 
                 Rectangle {
+                    x: 0px;
+                    y: 0px;
                     width: 228px;
+                    height: 100%;
                     background: #12181e;
 
                     VerticalLayout {
@@ -191,10 +357,10 @@ export component MainWindow inherits Window {
                                 vertical-alignment: center;
                             }
                             Rectangle { horizontal-stretch: 1; }
-                            Button {
+                            DarkButton {
                                 text: "+ 新建";
-                                width: 66px;
-                                height: 28px;
+                                width: 70px;
+                                primary: true;
                                 clicked => { root.new-session-requested(); }
                             }
                         }
@@ -317,10 +483,19 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                Rectangle { width: 1px; background: #27313a; }
+                Rectangle {
+                    x: 228px;
+                    y: 0px;
+                    width: 1px;
+                    height: 100%;
+                    background: #27313a;
+                }
 
                 VerticalLayout {
-                    horizontal-stretch: 1;
+                    x: 229px;
+                    y: 0px;
+                    width: parent.width - 229px;
+                    height: 100%;
                     spacing: 0px;
 
                     Rectangle {
@@ -339,16 +514,6 @@ export component MainWindow inherits Window {
                             padding-right: 10px;
                             spacing: 6px;
 
-                            Button {
-                                text: root.status-text == "重连中" ? "取消重连" : "重新连接";
-                                height: 28px;
-                                visible: root.active-session >= 0 && (root.status-text == "已断开" || root.status-text == "连接失败" || root.status-text == "重连中");
-                                clicked => {
-                                    if (root.status-text == "重连中") { root.cancel-reconnect-requested(); }
-                                    else { root.reconnect-requested(); }
-                                }
-                            }
-
                             for tab in root.tabs: Rectangle {
                                 width: 176px;
                                 height: 32px;
@@ -358,10 +523,30 @@ export component MainWindow inherits Window {
                                 border-width: tab.active ? 1px : 0px;
                                 border-color: #3b5364;
 
-                                TouchArea {
-                                    width: parent.width - 26px;
-                                    height: parent.height;
-                                    clicked => { root.select-session-requested(tab.id); }
+                                ContextMenuArea {
+                                    Menu {
+                                        MenuItem {
+                                            title: "重新连接";
+                                            enabled: tab.state == "已断开" || tab.state == "连接失败";
+                                            activated => { root.reconnect-requested(tab.id); }
+                                        }
+                                        MenuItem {
+                                            title: "取消重连";
+                                            enabled: tab.state == "重连中";
+                                            activated => { root.cancel-reconnect-requested(tab.id); }
+                                        }
+                                        MenuSeparator { }
+                                        MenuItem {
+                                            title: "关闭标签";
+                                            activated => { root.close-session-requested(tab.id); }
+                                        }
+                                    }
+
+                                    TouchArea {
+                                        width: parent.width - 26px;
+                                        height: parent.height;
+                                        clicked => { root.select-session-requested(tab.id); }
+                                    }
                                 }
 
                                 HorizontalLayout {
@@ -374,7 +559,7 @@ export component MainWindow inherits Window {
                                         height: 6px;
                                         y: 13px;
                                         border-radius: 3px;
-                                        background: tab.state == "已连接" ? #7ac17f : tab.state == "连接中" ? #d8b65c : #77828b;
+                                        background: tab.state == "已连接" ? #7ac17f : tab.state == "连接中" || tab.state == "重连中" ? #d8b65c : #77828b;
                                     }
 
                                     Text {
@@ -523,21 +708,34 @@ export component MainWindow inherits Window {
                                 opacity: 0.8;
                             }
 
-                            if (root.active-session < 0) : VerticalLayout {
-                                alignment: center;
-                                spacing: 12px;
-                                Text {
-                                    text: "RustTerm";
-                                    color: #dce5ec;
-                                    font-size: 30px;
-                                    font-weight: 700;
-                                    horizontal-alignment: center;
-                                }
-                                Text {
-                                    text: "双击左侧已保存的连接开始会话";
-                                    color: #7f8c96;
-                                    font-size: 14px;
-                                    horizontal-alignment: center;
+                            if (root.active-session < 0) : Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: 100%;
+                                height: 100%;
+
+                                VerticalLayout {
+                                    width: 100%;
+                                    height: 100%;
+                                    alignment: center;
+                                    spacing: 12px;
+
+                                    Text {
+                                        width: 100%;
+                                        text: "RustTerm";
+                                        color: #dce5ec;
+                                        font-size: 30px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                    }
+                                    Text {
+                                        width: 100%;
+                                        text: "双击左侧已保存的连接开始会话";
+                                        color: #7f8c96;
+                                        font-size: 14px;
+                                        horizontal-alignment: center;
+                                        wrap: no-wrap;
+                                    }
                                 }
                             }
                         }
@@ -588,7 +786,7 @@ export component MainWindow inherits Window {
                 padding-right: 8px;
                 spacing: 8px;
                 Text { text: root.notice-text; color: #f0d7d7; font-size: 12px; vertical-alignment: center; overflow: elide; }
-                Button { text: "×"; width: 30px; clicked => { root.dismiss-notice(); } }
+                DarkButton { text: "×"; width: 30px; clicked => { root.dismiss-notice(); } }
             }
         }
 
@@ -598,116 +796,129 @@ export component MainWindow inherits Window {
             background: #05080bcc;
 
             Rectangle {
-                width: 540px;
-                height: min(root.height - 40px, root.form-auth-index == 1 ? 596px : 536px);
-                border-radius: 10px;
-                background: #182028;
+                width: 560px;
+                height: min(root.height - 40px, root.form-auth-index == 1 ? 604px : 542px);
+                border-radius: 12px;
+                background: #161f27;
                 border-width: 1px;
-                border-color: #3a4a56;
+                border-color: #33444f;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
 
                 VerticalLayout {
-                    x: 24px;
+                    x: 26px;
                     y: 22px;
-                    width: parent.width - 48px;
+                    width: parent.width - 52px;
                     height: parent.height - 44px;
-                    spacing: 8px;
+                    spacing: 10px;
 
-                    Text {
-                        text: root.selected-profile-id == "" ? "新建 SSH 连接" : "编辑 SSH 连接";
-                        color: #edf3f7;
-                        font-size: 21px;
-                        font-weight: 700;
-                        height: 30px;
+                    HorizontalLayout {
+                        height: 32px;
+                        spacing: 10px;
+                        Rectangle {
+                            width: 4px;
+                            height: 22px;
+                            border-radius: 2px;
+                            background: #4ca8be;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        Text {
+                            text: root.selected-profile-id == "" ? "新建 SSH 连接" : "编辑 SSH 连接";
+                            color: #edf3f7;
+                            font-size: 20px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
                     }
 
                     HorizontalLayout {
-                        spacing: 12px;
-                        height: 52px;
+                        spacing: 18px;
+                        height: 56px;
                         VerticalLayout {
-                            spacing: 4px;
-                            Text { text: "配置名称（可空）"; color: #aab8c2; font-size: 12px; }
-                            LineEdit { text <=> root.form-profile-name; placeholder-text: "办公服务器"; }
+                            horizontal-stretch: 1;
+                            spacing: 5px;
+                            Text { text: "配置名称"; color: #8fa0ac; font-size: 12px; }
+                            DarkInput { text <=> root.form-profile-name; placeholder-text: "办公服务器（可留空）"; }
                         }
                         VerticalLayout {
-                            width: 132px;
-                            spacing: 2px;
+                            width: 140px;
+                            spacing: 4px;
                             DarkCheckBox { text: "保存配置"; checked <=> root.form-save-profile; }
                             DarkCheckBox { text: "自动重连"; checked <=> root.form-auto-reconnect; }
                         }
                     }
 
                     HorizontalLayout {
-                        spacing: 12px;
-                        height: 58px;
+                        spacing: 18px;
+                        height: 56px;
                         VerticalLayout {
                             horizontal-stretch: 1;
-                            spacing: 4px;
-                            Text { text: "主机"; color: #aab8c2; font-size: 12px; }
-                            LineEdit { width: 100%; text <=> root.form-host; placeholder-text: "192.168.1.10"; }
+                            spacing: 5px;
+                            Text { text: "主机"; color: #8fa0ac; font-size: 12px; }
+                            DarkInput { text <=> root.form-host; placeholder-text: "192.168.1.10"; }
                         }
                         VerticalLayout {
-                            width: 110px;
-                            spacing: 4px;
-                            Text { text: "端口"; color: #aab8c2; font-size: 12px; }
-                            LineEdit { width: 110px; text <=> root.form-port; input-type: number; }
+                            width: 120px;
+                            spacing: 5px;
+                            Text { text: "端口"; color: #8fa0ac; font-size: 12px; }
+                            DarkInput { text <=> root.form-port; numeric: true; }
                         }
                     }
 
                     VerticalLayout {
-                        spacing: 4px;
-                        height: 58px;
-                        Text { text: "用户名"; color: #aab8c2; font-size: 12px; }
-                        LineEdit { text <=> root.form-username; }
+                        spacing: 5px;
+                        height: 56px;
+                        Text { text: "用户名"; color: #8fa0ac; font-size: 12px; }
+                        DarkInput { text <=> root.form-username; placeholder-text: "root"; }
                     }
 
                     VerticalLayout {
-                        spacing: 4px;
-                        height: 58px;
-                        Text { text: "认证方式"; color: #aab8c2; font-size: 12px; }
-                        ComboBox {
-                            model: ["密码", "私钥"];
-                            current-index <=> root.form-auth-index;
-                        }
+                        spacing: 5px;
+                        height: 56px;
+                        Text { text: "认证方式"; color: #8fa0ac; font-size: 12px; }
+                        SegmentedSelector { selected-index <=> root.form-auth-index; }
                     }
 
                     if (root.form-auth-index == 0) : VerticalLayout {
-                        spacing: 4px;
-                        height: 58px;
-                        Text { text: "密码"; color: #aab8c2; font-size: 12px; }
-                        LineEdit { text <=> root.form-password; input-type: password; }
+                        spacing: 5px;
+                        height: 56px;
+                        Text { text: "密码"; color: #8fa0ac; font-size: 12px; }
+                        DarkInput { text <=> root.form-password; secret: true; }
                     }
 
                     if (root.form-auth-index == 1) : VerticalLayout {
-                        spacing: 6px;
-                        height: 118px;
-                        HorizontalLayout {
-                            spacing: 8px;
-                            height: 54px;
-                            VerticalLayout {
-                                spacing: 4px;
-                                Text { text: "私钥文件"; color: #aab8c2; font-size: 12px; }
-                                LineEdit { text <=> root.form-key-path; placeholder-text: "C:\\Users\\you\\.ssh\\id_ed25519"; }
+                        spacing: 10px;
+                        height: 116px;
+                        VerticalLayout {
+                            spacing: 5px;
+                            Text { text: "私钥文件"; color: #8fa0ac; font-size: 12px; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                DarkInput {
+                                    horizontal-stretch: 1;
+                                    text <=> root.form-key-path;
+                                    placeholder-text: "C:\\Users\\you\\.ssh\\id_ed25519";
+                                    monospace: true;
+                                }
+                                DarkButton { text: "浏览…"; width: 84px; clicked => { root.choose-private-key(); } }
                             }
-                            Button { text: "浏览…"; y: 24px; height: 30px; clicked => { root.choose-private-key(); } }
                         }
                         VerticalLayout {
-                            spacing: 4px;
-                            Text { text: "私钥口令（可空）"; color: #aab8c2; font-size: 12px; }
-                            LineEdit { text <=> root.form-passphrase; input-type: password; }
+                            spacing: 5px;
+                            Text { text: "私钥口令（可空）"; color: #8fa0ac; font-size: 12px; }
+                            DarkInput { text <=> root.form-passphrase; secret: true; }
                         }
                     }
 
                     DarkCheckBox {
                         visible: root.form-save-profile;
-                        text: root.form-auth-index == 0 ? "保存密码到 Windows 凭据管理器" : "保存私钥口令到 Windows 凭据管理器";
+                        text: root.form-auth-index == 0 ? "把密码保存到 Windows 凭据管理器" : "把私钥口令保存到 Windows 凭据管理器";
                         checked <=> root.form-remember-secret;
                     }
 
                     Text {
                         text: root.form-error;
-                        color: #ef9b9b;
+                        color: #f0a0a0;
                         font-size: 12px;
                         height: root.form-error == "" ? 0px : 34px;
                         wrap: word-wrap;
@@ -717,10 +928,11 @@ export component MainWindow inherits Window {
 
                     HorizontalLayout {
                         spacing: 10px;
-                        Button { text: "日志目录"; width: 96px; clicked => { root.open-log-directory(); } }
+                        height: 34px;
+                        DarkButton { text: "日志目录"; width: 96px; clicked => { root.open-log-directory(); } }
                         Rectangle { horizontal-stretch: 1; }
-                        Button { text: "取消"; width: 88px; clicked => { root.cancel-connection(); } }
-                        Button { text: "连接"; width: 104px; clicked => { root.submit-connection(); } }
+                        DarkButton { text: "取消"; width: 92px; clicked => { root.cancel-connection(); } }
+                        DarkButton { text: "连接"; width: 108px; primary: true; clicked => { root.submit-connection(); } }
                     }
                 }
             }
@@ -773,9 +985,9 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         spacing: 8px;
                         alignment: end;
-                        Button { text: "拒绝"; width: 80px; clicked => { root.host-key-decision(2); } }
-                        if (!root.host-key-changed) : Button { text: "仅本次"; width: 88px; clicked => { root.host-key-decision(0); } }
-                        Button { text: root.host-key-changed ? "仍然信任并更新" : "信任并保存"; width: 154px; clicked => { root.host-key-decision(1); } }
+                        DarkButton { text: "拒绝"; width: 84px; clicked => { root.host-key-decision(2); } }
+                        if (!root.host-key-changed) : DarkButton { text: "仅本次"; width: 92px; clicked => { root.host-key-decision(0); } }
+                        DarkButton { text: root.host-key-changed ? "仍然信任并更新" : "信任并保存"; width: 158px; primary: true; clicked => { root.host-key-decision(1); } }
                     }
                 }
             }
@@ -789,7 +1001,7 @@ export component TransferWindow inherits Window {
     preferred-height: 390px;
     min-width: 480px;
     min-height: 350px;
-    background: #f2f2f2;
+    background: #0b0f13;
     default-font-family: "Microsoft YaHei UI";
     default-font-size: 13px;
 
@@ -809,7 +1021,7 @@ export component TransferWindow inherits Window {
     Rectangle {
         width: 100%;
         height: 100%;
-        background: #f2f2f2;
+        background: #0b0f13;
         VerticalLayout {
             padding: 26px;
             spacing: 15px;
@@ -820,65 +1032,67 @@ export component TransferWindow inherits Window {
                 Rectangle {
                     width: 44px;
                     height: 52px;
-                    background: #e6b93d;
-                    border-radius: 4px;
-                    Text { text: "↑"; color: #26323a; font-size: 28px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                    background: #2d8ca8;
+                    border-radius: 8px;
+                    Text { text: "↑"; color: #061a22; font-size: 28px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
                 }
                 VerticalLayout {
                     spacing: 4px;
-                    Text { text: "用 SFTP 发送到服务器主目录"; color: #333b42; font-size: 17px; font-weight: 700; }
-                    Text { text: root.queue-text; color: #68737c; font-size: 12px; }
+                    Text { text: "用 SFTP 发送到服务器主目录"; color: #e4edf3; font-size: 17px; font-weight: 700; }
+                    Text { text: root.queue-text; color: #8fa0ac; font-size: 12px; }
                 }
             }
 
             Rectangle {
                 height: 24px;
-                background: #dedede;
+                background: #17222a;
                 border-width: 1px;
-                border-color: #c6c6c6;
+                border-color: #2a3742;
+                border-radius: 4px;
                 clip: true;
                 Rectangle {
                     x: 0;
                     y: 0;
                     width: parent.width * clamp(root.progress, 0, 1);
                     height: 100%;
-                    background: #13a538;
+                    background: #2d8ca8;
                 }
             }
 
             HorizontalLayout {
                 height: 26px;
-                Text { text: "文件名："; color: #333b42; width: 96px; }
-                Text { text: root.file-name; color: #20262b; horizontal-stretch: 1; overflow: elide; }
+                Text { text: "文件名："; color: #8fa0ac; width: 96px; }
+                Text { text: root.file-name; color: #e4edf3; horizontal-stretch: 1; overflow: elide; }
             }
             HorizontalLayout {
                 height: 26px;
-                Text { text: "文件大小："; color: #333b42; width: 96px; }
-                Text { text: root.file-size; color: #20262b; }
+                Text { text: "文件大小："; color: #8fa0ac; width: 96px; }
+                Text { text: root.file-size; color: #d3dde5; }
             }
             HorizontalLayout {
                 height: 26px;
-                Text { text: "传输大小："; color: #333b42; width: 96px; }
-                Text { text: root.transferred-size; color: #20262b; }
+                Text { text: "传输大小："; color: #8fa0ac; width: 96px; }
+                Text { text: root.transferred-size; color: #d3dde5; }
             }
             HorizontalLayout {
                 height: 26px;
-                Text { text: "传输速率："; color: #333b42; width: 96px; }
-                Text { text: root.speed-text; color: #20262b; }
+                Text { text: "传输速率："; color: #8fa0ac; width: 96px; }
+                Text { text: root.speed-text; color: #d3dde5; }
             }
-            Text { text: root.status-text; color: #5b656d; font-size: 12px; overflow: elide; }
+            Text { text: root.status-text; color: #93a4b0; font-size: 12px; overflow: elide; }
 
             Rectangle { vertical-stretch: 1; }
             HorizontalLayout {
                 height: 34px;
-                CheckBox {
+                DarkCheckBox {
                     text: "传输完成后关闭对话框";
                     checked <=> root.close-when-done;
                 }
                 Rectangle { horizontal-stretch: 1; }
-                Button {
+                DarkButton {
                     text: root.finished ? "关闭" : "取消";
                     width: 92px;
+                    primary: root.finished;
                     clicked => {
                         if (root.finished) {
                             root.close-requested();
@@ -926,24 +1140,25 @@ export component SftpWindow inherits Window {
                 spacing: 8px;
                 height: 34px;
                 Text { text: "SFTP 文件"; color: #edf3f7; font-size: 19px; font-weight: 700; vertical-alignment: center; width: 110px; }
-                Button { text: "刷新"; width: 70px; clicked => { root.refresh-requested(); } }
-                Button { text: "上级"; width: 70px; clicked => { root.navigate-requested(".."); } }
-                Button { text: "打开"; width: 70px; enabled: root.selected-path != ""; clicked => { root.open-requested(root.selected-path, root.selected-directory); } }
+                DarkButton { text: "刷新"; width: 74px; clicked => { root.refresh-requested(); } }
+                DarkButton { text: "上级"; width: 74px; clicked => { root.navigate-requested(".."); } }
+                DarkButton { text: "打开"; width: 74px; enabled: root.selected-path != ""; clicked => { root.open-requested(root.selected-path, root.selected-directory); } }
                 Rectangle { horizontal-stretch: 1; }
-                Button { text: "上传…"; width: 82px; clicked => { root.upload-requested(); } }
-                Button { text: "下载…"; width: 82px; enabled: root.selected-path != "" && !root.selected-directory; clicked => { root.download-requested(root.selected-path); } }
-                Button { text: "关闭"; width: 70px; clicked => { root.close-requested(); } }
+                DarkButton { text: "上传…"; width: 86px; clicked => { root.upload-requested(); } }
+                DarkButton { text: "下载…"; width: 86px; enabled: root.selected-path != "" && !root.selected-directory; clicked => { root.download-requested(root.selected-path); } }
+                DarkButton { text: "关闭"; width: 74px; clicked => { root.close-requested(); } }
             }
 
             HorizontalLayout {
                 spacing: 8px;
                 height: 32px;
                 Text { text: "路径"; color: #9fb0bc; vertical-alignment: center; width: 42px; }
-                path-edit := LineEdit {
+                path-edit := DarkInput {
                     text <=> root.remote-path;
+                    monospace: true;
                     accepted => { root.navigate-requested(root.remote-path); }
                 }
-                Button { text: "转到"; width: 70px; clicked => { root.navigate-requested(path-edit.text); } }
+                DarkButton { text: "转到"; width: 74px; clicked => { root.navigate-requested(path-edit.text); } }
             }
 
             Rectangle {

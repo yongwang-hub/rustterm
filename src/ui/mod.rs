@@ -218,19 +218,21 @@ impl AppController {
         });
 
         let weak_reconnect = weak.clone();
-        window.on_reconnect_requested(move || {
+        window.on_reconnect_requested(move |id| {
             if let Some(app) = weak_reconnect.upgrade() {
                 let app = app.borrow();
-                if let Some(session) = app.active.and_then(|id| app.sessions.get(&id)) {
+                let session_id = SessionId(id.max(0) as u64);
+                if let Some(session) = app.sessions.get(&session_id) {
                     let _ = session.command.try_send(SessionCommand::Reconnect);
                 }
             }
         });
         let weak_cancel_reconnect = weak.clone();
-        window.on_cancel_reconnect_requested(move || {
+        window.on_cancel_reconnect_requested(move |id| {
             if let Some(app) = weak_cancel_reconnect.upgrade() {
                 let app = app.borrow();
-                if let Some(session) = app.active.and_then(|id| app.sessions.get(&id)) {
+                let session_id = SessionId(id.max(0) as u64);
+                if let Some(session) = app.sessions.get(&session_id) {
                     let _ = session.command.try_send(SessionCommand::CancelReconnect);
                 }
             }
