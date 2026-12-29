@@ -12,8 +12,8 @@ use tokio::sync::mpsc;
 
 use crate::config::{ConfigStore, SavedProfile, SecretKind, SecretStore};
 use crate::model::{
-    AuthMethod, ConnectionSpec, HostKeyDecision, HostKeyPrompt, SessionId, SessionState,
-    TerminalLine, TerminalSize, TerminalSnapshot,
+    ConnectionSpec, HostKeyDecision, HostKeyPrompt, SessionId, SessionState, TerminalLine,
+    TerminalSize, TerminalSnapshot,
 };
 use crate::session::messages::{CommandSender, SessionCommand, SessionEvent};
 use crate::session::worker::SessionWorker;
@@ -328,22 +328,6 @@ impl AppController {
             }
         });
 
-        let weak_choose = weak.clone();
-        window.on_choose_private_key(move || {
-            let weak_for_dialog = weak_choose.clone();
-            let _ = slint::spawn_local(async move {
-                let file = rfd::AsyncFileDialog::new()
-                    .set_title("选择 SSH 私钥")
-                    .pick_file()
-                    .await;
-                if let (Some(file), Some(app)) = (file, weak_for_dialog.upgrade()) {
-                    app.borrow()
-                        .window
-                        .set_form_key_path(file.path().to_string_lossy().into_owned().into());
-                }
-            });
-        });
-
         let weak_select = weak.clone();
         window.on_select_session_requested(move |id| {
             if let Some(app) = weak_select.upgrade() {
@@ -536,10 +520,7 @@ impl AppController {
         self.window.set_form_host("127.0.0.1".into());
         self.window.set_form_port("22".into());
         self.window.set_form_username("root".into());
-        self.window.set_form_auth_index(0);
         self.window.set_form_password("".into());
-        self.window.set_form_key_path("".into());
-        self.window.set_form_passphrase("".into());
         self.window.set_form_save_profile(true);
         self.window.set_form_remember_secret(false);
         self.window.set_form_auto_reconnect(true);
@@ -577,17 +558,10 @@ impl AppController {
             .set_selected_profile_id(profile.id.clone().into());
         self.load_profile(index);
 
-        let missing_password =
-            profile.auth == AuthMethod::Password && self.window.get_form_password().is_empty();
-        let missing_key_path = profile.auth == AuthMethod::PrivateKey
-            && self.window.get_form_key_path().trim().is_empty();
-        if missing_password || missing_key_path {
+        if self.window.get_form_password().is_empty() {
             self.window.set_connect_dialog_visible(true);
-            self.window.set_form_error(if missing_password {
-                "该连接未保存密码，请输入密码后连接；也可以勾选保存密码。".into()
-            } else {
-                "请选择该连接使用的 SSH 私钥文件。".into()
-            });
+            self.window
+                .set_form_error("该连接未保存密码，请输入密码后连接；也可以勾选保存密码。".into());
             return;
         }
 
@@ -612,17 +586,6 @@ impl AppController {
             return;
         }
 
-        let auth = if self.window.get_form_auth_index() == 1 {
-            AuthMethod::PrivateKey
-        } else {
-            AuthMethod::Password
-        };
-        let private_key_path = self.window.get_form_key_path().to_string();
-        if auth == AuthMethod::PrivateKey && private_key_path.trim().is_empty() {
-            self.window.set_form_error("请选择私钥文件".into());
-            return;
-        }
-
         let selected_id = self.window.get_selected_profile_id().to_string();
         let existing_id = self
             .profiles
@@ -636,7 +599,6 @@ impl AppController {
             None
         };
         let password = self.window.get_form_password().to_string();
-        let key_passphrase = self.window.get_form_passphrase().to_string();
         let remember_secret = save_profile && self.window.get_form_remember_secret();
         let auto_reconnect = self.window.get_form_auto_reconnect();
 
@@ -647,12 +609,6 @@ impl AppController {
                 host: host.clone(),
                 port,
                 username: username.clone(),
-                auth,
-                private_key_path: if auth == AuthMethod::PrivateKey {
-                    Some(private_key_path.clone().into())
-                } else {
-                    None
-                },
                 remember_secret,
                 auto_reconnect,
             };
@@ -661,17 +617,9 @@ impl AppController {
                 return;
             }
             let secret_result = if remember_secret {
-                match auth {
-                    AuthMethod::Password => SecretStore::set(id, SecretKind::Password, &password),
-                    AuthMethod::PrivateKey => {
-                        SecretStore::set(id, SecretKind::KeyPassphrase, &key_passphrase)
-                    }
-                }
+                SecretStore::set(id, SecretKind::Password, &password)
             } else {
-                match auth {
-                    AuthMethod::Password => SecretStore::delete(id, SecretKind::Password),
-                    AuthMethod::PrivateKey => SecretStore::delete(id, SecretKind::KeyPassphrase),
-                }
+                SecretStore::delete(id, SecretKind::Password)
             };
             if let Err(error) = secret_result {
                 self.window.set_form_error(error.to_string().into());
@@ -683,14 +631,7 @@ impl AppController {
             host: host.clone(),
             port,
             username: username.clone(),
-            auth,
             password: Some(password),
-            private_key_path: if auth == AuthMethod::PrivateKey {
-                Some(private_key_path.into())
-            } else {
-                None
-            },
-            key_passphrase: Some(key_passphrase).filter(|value| !value.is_empty()),
             remember_secret,
             auto_reconnect,
         };
@@ -773,32 +714,14 @@ impl AppController {
         self.window.set_form_host(profile.host.into());
         self.window.set_form_port(profile.port.to_string().into());
         self.window.set_form_username(profile.username.into());
-        self.window.set_form_auth_index(match profile.auth {
-            AuthMethod::Password => 0,
-            AuthMethod::PrivateKey => 1,
-        });
-        self.window.set_form_key_path(
-            profile
-                .private_key_path
-                .map(|path| path.to_string_lossy().into_owned().into())
-                .unwrap_or_default(),
-        );
         self.window.set_form_save_profile(true);
         self.window
             .set_form_remember_secret(profile.remember_secret);
         self.window.set_form_auto_reconnect(profile.auto_reconnect);
         self.window.set_form_password("".into());
-        self.window.set_form_passphrase("".into());
         if profile.remember_secret {
-            let kind = match profile.auth {
-                AuthMethod::Password => SecretKind::Password,
-                AuthMethod::PrivateKey => SecretKind::KeyPassphrase,
-            };
-            match SecretStore::get(&profile.id, kind) {
-                Ok(Some(secret)) => match profile.auth {
-                    AuthMethod::Password => self.window.set_form_password(secret.into()),
-                    AuthMethod::PrivateKey => self.window.set_form_passphrase(secret.into()),
-                },
+            match SecretStore::get(&profile.id, SecretKind::Password) {
+                Ok(Some(secret)) => self.window.set_form_password(secret.into()),
                 Ok(None) => {}
                 Err(error) => self.window.set_notice_text(error.to_string().into()),
             }

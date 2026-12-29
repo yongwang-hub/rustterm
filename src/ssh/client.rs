@@ -5,10 +5,10 @@ use tokio::sync::RwLock;
 
 use russh::Disconnect;
 use russh::client::{AuthResult, Config, Handle, Handler};
-use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::keys::PublicKeyOrCertificate;
 
 use crate::error::{AppError, AppResult};
-use crate::model::{AuthMethod, ConnectionSpec, TerminalSize};
+use crate::model::{ConnectionSpec, TerminalSize};
 use crate::ssh::host_key::HostKeyBroker;
 
 pub struct ClientHandler {
@@ -73,41 +73,15 @@ pub async fn connect(spec: &ConnectionSpec, handler: ClientHandler) -> AppResult
 }
 
 pub async fn authenticate(handle: &mut SshHandle, spec: &ConnectionSpec) -> AppResult<()> {
-    let authenticated = match spec.auth {
-        AuthMethod::Password => {
-            let password = spec.password.as_deref().unwrap_or_default();
-            handle
-                .authenticate_password(spec.username.clone(), password)
-                .await
-        }
-        AuthMethod::PrivateKey => {
-            let path = spec
-                .private_key_path
-                .as_ref()
-                .ok_or_else(|| AppError::InvalidInput("未选择私钥文件".into()))?;
-            let passphrase = spec.key_passphrase.as_deref();
-            let key = russh::keys::load_secret_key(path, passphrase)
-                .map_err(|error| AppError::Ssh(format!("读取私钥失败：{error}")))?;
-            let hash_alg = if key.algorithm().is_rsa() {
-                handle
-                    .best_supported_rsa_hash()
-                    .await
-                    .map_err(|error| AppError::Ssh(error.to_string()))?
-                    .flatten()
-            } else {
-                None
-            };
-            let key_with_hash = PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
-            handle
-                .authenticate_publickey(spec.username.clone(), key_with_hash)
-                .await
-        }
-    }
-    .map_err(|error| AppError::Ssh(format!("认证失败：{error}")))?;
+    let password = spec.password.as_deref().unwrap_or_default();
+    let authenticated = handle
+        .authenticate_password(spec.username.clone(), password)
+        .await
+        .map_err(|error| AppError::Ssh(format!("认证失败：{error}")))?;
 
     match authenticated {
         AuthResult::Success => Ok(()),
-        AuthResult::Failure { .. } => Err(AppError::Ssh("用户名、密码或密钥未被服务器接受".into())),
+        AuthResult::Failure { .. } => Err(AppError::Ssh("用户名或密码未被服务器接受".into())),
     }
 }
 

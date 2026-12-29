@@ -7,7 +7,6 @@ mod model;
 mod session;
 mod ssh;
 mod terminal;
-mod tray;
 mod ui;
 
 use simplelog::{Config as LogConfig, LevelFilter, WriteLogger};
@@ -15,15 +14,10 @@ use std::fs::File;
 
 slint::include_modules!();
 
-static MAIN_WINDOW: std::sync::OnceLock<slint::Weak<MainWindow>> = std::sync::OnceLock::new();
 static LOG_FILE_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 pub(crate) fn log_file_path() -> Option<&'static std::path::PathBuf> {
     LOG_FILE_PATH.get()
-}
-
-pub(crate) fn main_window_handle() -> slint::Weak<MainWindow> {
-    MAIN_WINDOW.get().cloned().unwrap_or_default()
 }
 
 fn main() -> Result<(), slint::PlatformError> {
@@ -42,19 +36,24 @@ fn main() -> Result<(), slint::PlatformError> {
     let window = MainWindow::new()?;
     apply_window_icon(&window);
     let window_handle = window.as_weak();
-    let _ = MAIN_WINDOW.set(window_handle.clone());
     let controller = ui::AppController::new(window, runtime.handle().clone());
-    let tray_runtime = tray::install();
-    log::info!("托盘可用：{}", tray_runtime.is_some());
     let Some(window) = window_handle.upgrade() else {
         return Ok(());
     };
+    let close_handle = window_handle.clone();
     window.window().on_close_requested(move || {
-        log::info!("收到主窗口关闭请求，托盘可用={}", tray_runtime.is_some());
-        if tray_runtime.is_none() {
-            let _ = slint::quit_event_loop();
+        let Some(window) = close_handle.upgrade() else {
+            return slint::CloseRequestResponse::HideWindow;
+        };
+        if !window.get_quit_dialog_visible() {
+            log::info!("收到主窗口关闭请求，弹出退出确认");
+            window.set_quit_dialog_visible(true);
         }
-        slint::CloseRequestResponse::HideWindow
+        slint::CloseRequestResponse::KeepWindowShown
+    });
+    window.on_confirm_quit(|| {
+        log::info!("用户确认退出");
+        let _ = slint::quit_event_loop();
     });
     window.show()?;
     controller

@@ -1,26 +1,12 @@
-use std::path::PathBuf;
-
-use serde::{Deserialize, Serialize};
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SessionId(pub u64);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AuthMethod {
-    Password,
-    PrivateKey,
-}
 
 #[derive(Debug, Clone)]
 pub struct ConnectionSpec {
     pub host: String,
     pub port: u16,
     pub username: String,
-    pub auth: AuthMethod,
     pub password: Option<String>,
-    pub private_key_path: Option<PathBuf>,
-    pub key_passphrase: Option<String>,
     #[allow(dead_code)]
     pub remember_secret: bool,
     pub auto_reconnect: bool,

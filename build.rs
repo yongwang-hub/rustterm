@@ -6,12 +6,6 @@ include!("src/icon.rs");
 /// 嵌入 exe 的图标所包含的尺寸（像素）。
 const ICON_SIZES: [u32; 7] = [16, 24, 32, 48, 64, 128, 256];
 
-/// 托盘图标使用的像素尺寸。
-const TRAY_ICON_SIZE: u32 = 32;
-
-/// 窗口图标使用的像素尺寸。
-const WINDOW_ICON_SIZE: u32 = 256;
-
 fn main() {
     println!("cargo:rerun-if-changed=src/icon.rs");
     println!("cargo:rerun-if-changed=build.rs");
@@ -23,22 +17,6 @@ fn main() {
         .expect("解析图标 SVG");
 
     std::fs::write(out_dir.join("rustterm.ico"), build_ico(&tree)).expect("生成 rustterm.ico");
-    std::fs::write(
-        out_dir.join(format!("icon-{TRAY_ICON_SIZE}.rgba")),
-        render_rgba(&tree, TRAY_ICON_SIZE),
-    )
-    .expect("生成托盘图标");
-    std::fs::write(
-        out_dir.join(format!("icon-{WINDOW_ICON_SIZE}.rgba")),
-        render_rgba(&tree, WINDOW_ICON_SIZE),
-    )
-    .expect("生成窗口图标");
-    std::fs::write(
-        out_dir.join(format!("icon-{WINDOW_ICON_SIZE}.png")),
-        encode_png(&render_rgba(&tree, WINDOW_ICON_SIZE), WINDOW_ICON_SIZE),
-    )
-    .expect("生成图标 PNG");
-
     embed_icon(&out_dir);
 }
 
@@ -164,10 +142,10 @@ fn dib_from_rgba(rgba: &[u8], size: u32) -> Vec<u8> {
 
 /// 把 .ico 编译成 Windows 资源并链接进 exe。
 ///
-/// 找不到 rc.exe 时只告警不报错：窗口与托盘图标仍然可用，只是 exe 本身没有图标。
+/// 找不到 rc.exe 时只告警不报错：窗口图标仍然可用，只是 exe 本身没有图标。
 fn embed_icon(out_dir: &Path) {
     let Some(rc_exe) = find_rc_exe() else {
-        println!("cargo:warning=未找到 rc.exe，本次构建不会给 exe 嵌入图标（窗口与托盘图标不受影响）");
+        println!("cargo:warning=未找到 rc.exe，本次构建不会给 exe 嵌入图标（窗口图标不受影响）");
         return;
     };
 

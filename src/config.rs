@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
-use crate::model::AuthMethod;
 
 const CONFIG_VERSION: u32 = 1;
 const SERVICE_NAME: &str = "RustTerm";
@@ -15,9 +14,6 @@ pub struct SavedProfile {
     pub host: String,
     pub port: u16,
     pub username: String,
-    pub auth: AuthMethod,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub private_key_path: Option<PathBuf>,
     #[serde(default)]
     pub remember_secret: bool,
     #[serde(default = "default_true")]
@@ -128,14 +124,12 @@ impl ConfigStore {
 #[derive(Debug, Clone, Copy)]
 pub enum SecretKind {
     Password,
-    KeyPassphrase,
 }
 
 impl SecretKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::Password => "password",
-            Self::KeyPassphrase => "key-passphrase",
         }
     }
 }
@@ -178,10 +172,8 @@ impl SecretStore {
     }
 
     pub fn delete_profile_secrets(profile_id: &str) {
-        for kind in [SecretKind::Password, SecretKind::KeyPassphrase] {
-            if let Err(error) = Self::delete(profile_id, kind) {
-                log::warn!("删除会话 {profile_id} 的凭据失败：{error}");
-            }
+        if let Err(error) = Self::delete(profile_id, SecretKind::Password) {
+            log::warn!("删除会话 {profile_id} 的凭据失败：{error}");
         }
     }
 }
@@ -197,8 +189,6 @@ mod tests {
             host: host.into(),
             port: 22,
             username: "root".into(),
-            auth: AuthMethod::Password,
-            private_key_path: None,
             remember_secret: false,
             auto_reconnect: true,
         }
@@ -220,7 +210,28 @@ mod tests {
         assert!(loaded[0].auto_reconnect);
         let json = std::fs::read_to_string(&path).unwrap();
         assert!(!json.contains("\"password\":"));
-        assert!(!json.contains("\"key_passphrase\":"));
+        assert!(!json.contains("\"auth\":"));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn legacy_private_key_fields_are_ignored() {
+        let directory = std::env::temp_dir().join(format!(
+            "rustterm-config-test-{}-{}",
+            std::process::id(),
+            SavedProfile::new_id()
+        ));
+        let path = directory.join("sessions.json");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"version":1,"profiles":[{"id":"a","name":"","host":"example.test","port":22,"username":"root","auth":"private_key","private_key_path":"/tmp/id_ed25519","remember_secret":false,"auto_reconnect":true}]}"#,
+        )
+        .unwrap();
+        let loaded = ConfigStore::new(path).load().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].host, "example.test");
+        assert!(loaded[0].auto_reconnect);
         let _ = std::fs::remove_dir_all(directory);
     }
 

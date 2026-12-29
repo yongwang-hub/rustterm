@@ -2,8 +2,6 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum AppError {
-    #[error("输入无效：{0}")]
-    InvalidInput(String),
     #[error("SSH 错误：{0}")]
     Ssh(String),
     #[error("终端错误：{0}")]
