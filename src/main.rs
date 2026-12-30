@@ -40,6 +40,29 @@ fn main() -> Result<(), slint::PlatformError> {
     let Some(window) = window_handle.upgrade() else {
         return Ok(());
     };
+    let minimize_handle = window.as_weak();
+    window.on_minimize_window_requested(move || {
+        if let Some(window) = minimize_handle.upgrade() {
+            slint_ui_kit::minimize_window(window.window());
+        }
+    });
+    let maximize_handle = window.as_weak();
+    window.on_maximize_window_requested(move || {
+        if let Some(window) = maximize_handle.upgrade() {
+            let maximized = slint_ui_kit::toggle_maximize(window.window());
+            window.set_window_maximized(maximized);
+        }
+    });
+    let titlebar_close_handle = window.as_weak();
+    window.on_close_window_requested(move || {
+        let Some(window) = titlebar_close_handle.upgrade() else {
+            return;
+        };
+        if !window.get_quit_dialog_visible() {
+            log::info!("收到标题栏关闭请求，弹出退出确认");
+            window.set_quit_dialog_visible(true);
+        }
+    });
     let close_handle = window_handle.clone();
     window.window().on_close_requested(move || {
         let Some(window) = close_handle.upgrade() else {
@@ -55,10 +78,24 @@ fn main() -> Result<(), slint::PlatformError> {
         log::info!("用户确认退出");
         let _ = slint::quit_event_loop();
     });
+    let controls_handle = window.as_weak();
+    let maximized_handle = window.as_weak();
+    let titlebar_config = slint_ui_kit::TitleBarConfig::new(40.0, 138.0)
+        .controls_width_provider(move || {
+            controls_handle
+                .upgrade()
+                .map(|window| window.get_titlebar_controls_width())
+                .unwrap_or(138.0)
+        })
+        .center_on_start(true)
+        .on_maximized_changed(move |maximized| {
+            if let Some(window) = maximized_handle.upgrade() {
+                window.set_window_maximized(maximized);
+            }
+        });
+    let window_chrome = slint_ui_kit::install_titlebar(window.window(), titlebar_config);
     window.show()?;
-    controller
-        .borrow()
-        .install_native_file_drop(window.window());
+    controller.borrow().install_native_file_drop(&window_chrome);
     log::info!("进入 Slint 事件循环");
     let event_loop_result = slint::run_event_loop_until_quit();
     log::info!("Slint 事件循环已结束：{event_loop_result:?}");

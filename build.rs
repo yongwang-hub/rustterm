@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -10,7 +11,11 @@ fn main() {
     println!("cargo:rerun-if-changed=src/icon.rs");
     println!("cargo:rerun-if-changed=build.rs");
 
-    slint_build::compile("ui/app.slint").expect("编译 Slint UI");
+    let kit_entry = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../slint-ui-kit/crates/slint-ui-kit/ui/kit.slint");
+    let config = slint_build::CompilerConfiguration::new()
+        .with_library_paths(HashMap::from([("ui-kit".to_string(), kit_entry)]));
+    slint_build::compile_with_config("ui/app.slint", config).expect("编译 Slint UI");
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     let tree = resvg::usvg::Tree::from_str(ICON_SVG, &resvg::usvg::Options::default())
@@ -172,10 +177,7 @@ fn embed_icon(out_dir: &Path) {
                 String::from_utf8_lossy(&result.stdout),
                 String::from_utf8_lossy(&result.stderr)
             );
-            println!(
-                "cargo:warning=rc.exe 未能生成图标资源：{}",
-                message.trim()
-            );
+            println!("cargo:warning=rc.exe 未能生成图标资源：{}", message.trim());
         }
         Err(error) => {
             println!("cargo:warning=无法执行 rc.exe：{error}");

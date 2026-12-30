@@ -9,6 +9,8 @@ use crate::ssh::client::SshHandle;
 
 const SFTP_TIMEOUT: Duration = Duration::from_secs(20);
 const COPY_BUFFER_SIZE: usize = 32 * 1024;
+const SHELL_DIR_TIMEOUT: Duration = Duration::from_secs(3);
+const SHELL_DIR_COMMAND: &str = r#"p=$PPID; kids=$(cat /proc/$p/task/$p/children 2>/dev/null); [ -z "$kids" ] && kids=$(ps -o pid= --ppid "$p" 2>/dev/null); for c in $kids; do if [ "$c" != "$$" ]; then case "$(readlink /proc/$c/fd/0 2>/dev/null)" in /dev/pts/*|/dev/tty*) readlink /proc/$c/cwd 2>/dev/null; break;; esac; fi; done"#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteEntry {
@@ -165,31 +167,50 @@ pub async fn upload<F>(
     handle: &SshHandle,
     local_path: &Path,
     remote_path: &str,
+    login_user: &str,
     on_progress: F,
 ) -> AppResult<u64>
 where
     F: FnMut(u64) + Send,
 {
-    upload_inner(handle, local_path, remote_path, None, on_progress).await
+    upload_inner(
+        handle,
+        local_path,
+        remote_path,
+        login_user,
+        None,
+        on_progress,
+    )
+    .await
 }
 
 pub async fn upload_cancellable<F>(
     handle: &SshHandle,
     local_path: &Path,
     remote_path: &str,
+    login_user: &str,
     cancel: &std::sync::atomic::AtomicBool,
     on_progress: F,
 ) -> AppResult<u64>
 where
     F: FnMut(u64) + Send,
 {
-    upload_inner(handle, local_path, remote_path, Some(cancel), on_progress).await
+    upload_inner(
+        handle,
+        local_path,
+        remote_path,
+        login_user,
+        Some(cancel),
+        on_progress,
+    )
+    .await
 }
 
 async fn upload_inner<F>(
     handle: &SshHandle,
     local_path: &Path,
     remote_path: &str,
+    login_user: &str,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     mut on_progress: F,
 ) -> AppResult<u64>
@@ -209,11 +230,14 @@ where
     let flags = russh_sftp::protocol::OpenFlags::CREATE
         | russh_sftp::protocol::OpenFlags::EXCLUDE
         | russh_sftp::protocol::OpenFlags::WRITE;
-    let mut remote_file = timeout_sftp(
-        sftp.open_with_flags(remote_path, flags),
-        "创建远程文件失败（同名文件不会被覆盖）",
-    )
-    .await?;
+    let mut remote_file =
+        match tokio::time::timeout(SFTP_TIMEOUT, sftp.open_with_flags(remote_path, flags)).await {
+            Err(_) => return Err(AppError::Sftp(format!("创建远程文件超时：{remote_path}"))),
+            Ok(Ok(file)) => file,
+            Ok(Err(error)) => {
+                return Err(classify_open_error(&sftp, &error, remote_path, login_user).await);
+            }
+        };
     let mut buffer = vec![0_u8; COPY_BUFFER_SIZE];
     let mut transferred = 0_u64;
 
@@ -255,6 +279,87 @@ where
     Ok(transferred)
 }
 
+/// 通过独立的 exec 通道查询交互式 shell 进程的当前工作目录。
+/// 失败时返回 None，由调用方回退到 SFTP 主目录。
+pub async fn shell_working_directory(handle: &SshHandle) -> Option<String> {
+    match tokio::time::timeout(SHELL_DIR_TIMEOUT, query_shell_working_directory(handle)).await {
+        Ok(result) => result,
+        Err(_) => {
+            log::warn!("查询终端当前目录超时，回退到服务器主目录");
+            None
+        }
+    }
+}
+
+async fn query_shell_working_directory(handle: &SshHandle) -> Option<String> {
+    let mut channel = handle.channel_open_session().await.ok()?;
+    channel.exec(true, SHELL_DIR_COMMAND).await.ok()?;
+    let mut output = Vec::new();
+    loop {
+        match channel.wait().await {
+            Some(russh::ChannelMsg::Data { data }) => {
+                output.extend_from_slice(&data);
+                if output.len() > 4096 {
+                    break;
+                }
+            }
+            Some(russh::ChannelMsg::Eof | russh::ChannelMsg::Close) | None => break,
+            Some(_) => {}
+        }
+    }
+    let _ = channel.close().await;
+    let parsed = parse_shell_directory(&String::from_utf8_lossy(&output));
+    match &parsed {
+        Some(path) => log::info!("终端当前目录：{path}"),
+        None => log::warn!("未能获取终端当前目录，回退到服务器主目录"),
+    }
+    parsed
+}
+
+fn parse_shell_directory(output: &str) -> Option<String> {
+    let path = output.trim();
+    if path.starts_with('/')
+        && !path.contains('\n')
+        && !path.contains('\0')
+        && !path.ends_with(" (deleted)")
+    {
+        Some(path.to_owned())
+    } else {
+        None
+    }
+}
+
+async fn classify_open_error(
+    sftp: &SftpSession,
+    error: &russh_sftp::client::error::Error,
+    remote_path: &str,
+    login_user: &str,
+) -> AppError {
+    use russh_sftp::client::error::Error as SftpError;
+    use russh_sftp::protocol::StatusCode;
+
+    if let SftpError::Status(status) = error {
+        match status.status_code {
+            StatusCode::PermissionDenied => {
+                return AppError::Sftp(format!(
+                    "没有写入权限，无法创建 {remote_path}：当前 SFTP 身份为 {login_user}（切换 shell 用户不会改变 SFTP 身份），请上传到该用户有写权限的目录，或上传后使用 sudo 移动"
+                ));
+            }
+            StatusCode::NoSuchFile => {
+                return AppError::Sftp(format!("目标目录不存在，无法创建 {remote_path}"));
+            }
+            _ => {}
+        }
+    }
+    let exists = tokio::time::timeout(SFTP_TIMEOUT, sftp.try_exists(remote_path))
+        .await
+        .is_ok_and(|result| matches!(result, Ok(true)));
+    if exists {
+        return AppError::Sftp(format!("目标文件已存在：{remote_path}（同名文件不会覆盖）"));
+    }
+    AppError::Sftp(format!("创建远程文件失败 {remote_path}：{error}"))
+}
+
 pub fn default_upload_remote_path(directory: &str, local_path: &Path) -> AppResult<String> {
     let name = local_path
         .file_name()
@@ -278,5 +383,24 @@ mod tests {
         assert_eq!(parent_remote("/a.txt").as_deref(), Some("/"));
         assert_eq!(parent_remote("/"), None);
         assert_eq!(remote_file_name("/home/a.txt"), "a.txt");
+    }
+
+    #[test]
+    fn shell_directory_output_is_validated() {
+        assert_eq!(
+            parse_shell_directory("/home/jyd\n").as_deref(),
+            Some("/home/jyd")
+        );
+        assert_eq!(
+            parse_shell_directory("/home/my dir\r\n").as_deref(),
+            Some("/home/my dir")
+        );
+        assert_eq!(parse_shell_directory(""), None);
+        assert_eq!(parse_shell_directory(".\n"), None);
+        assert_eq!(
+            parse_shell_directory("bash: /proc: Permission denied\n"),
+            None
+        );
+        assert_eq!(parse_shell_directory("/home/gone (deleted)\n"), None);
     }
 }

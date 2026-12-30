@@ -22,8 +22,8 @@ use crate::ssh::host_key::HostKeyDecisionRegistry;
 use crate::ssh::sftp::{self, RemoteEntry};
 use crate::terminal::input::{KeyInput, paste_bytes};
 use crate::{
-    MainWindow, RemoteFile, SavedProfileItem, SessionTab, SftpWindow, TerminalSegment as UiSegment,
-    TransferWindow,
+    AboutWindow, MainWindow, RemoteFile, SavedProfileItem, SessionTab, SftpWindow,
+    TerminalSegment as UiSegment, TransferWindow,
 };
 
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
@@ -78,6 +78,7 @@ struct SessionUi {
     title: String,
     state: SessionState,
     target: String,
+    username: String,
     snapshot: Option<TerminalSnapshot>,
     rows_model: Rc<VecModel<crate::TerminalLine>>,
     shared_ssh: SharedSsh,
@@ -93,6 +94,7 @@ enum TransferUpdate {
         total: usize,
         name: String,
         size: u64,
+        target: String,
     },
     Progress {
         transferred: u64,
@@ -132,10 +134,16 @@ pub struct AppController {
     sftp_generation: AtomicU64,
     sftp_session: Option<SessionId>,
     transfer_window: Option<TransferWindow>,
+    about_window: Option<(
+        AboutWindow,
+        slint_ui_kit::WindowChrome,
+        slint_ui_kit::ModalHandle,
+    )>,
     transfer_cancel: Option<Arc<AtomicBool>>,
     transfer_generation: u64,
     transfer_session: Option<SessionId>,
     transfer_file_size: u64,
+    transfer_target: String,
     native_drag_paths: Vec<std::path::PathBuf>,
     native_drag_timer: Timer,
 }
@@ -182,10 +190,12 @@ impl AppController {
             sftp_generation: AtomicU64::new(0),
             sftp_session: None,
             transfer_window: None,
+            about_window: None,
             transfer_cancel: None,
             transfer_generation: 0,
             transfer_session: None,
             transfer_file_size: 0,
+            transfer_target: String::new(),
             native_drag_paths: Vec::new(),
             native_drag_timer: Timer::default(),
         }));
@@ -299,6 +309,13 @@ impl AppController {
             if let Some(app) = weak_cancel.upgrade() {
                 app.borrow().window.set_connect_dialog_visible(false);
                 app.borrow().window.set_form_error("".into());
+            }
+        });
+
+        let weak_about = weak.clone();
+        window.on_about_requested(move || {
+            if let Some(app) = weak_about.upgrade() {
+                app.borrow_mut().show_about_window();
             }
         });
 
@@ -659,6 +676,7 @@ impl AppController {
                 title: format!("{username}@{host}"),
                 state: SessionState::Connecting,
                 target: format!("{username}@{host}:{port}"),
+                username: username.clone(),
                 snapshot: None,
                 rows_model,
                 shared_ssh,
@@ -927,11 +945,11 @@ impl AppController {
         });
     }
 
-    pub fn install_native_file_drop(&self, slint_window: &slint::Window) {
-        use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+    pub fn install_native_file_drop(&self, chrome: &slint_ui_kit::WindowChrome) {
+        use slint::winit_030::{EventResult, winit::event::WindowEvent};
 
         let weak = self.app_weak.clone().unwrap_or_default();
-        slint_window.on_winit_window_event(move |_, event| match event {
+        chrome.on_event(move |_, event| match event {
             WindowEvent::HoveredFile(path) => {
                 log::info!("拖放文件进入窗口：{}", path.display());
                 EventResult::PreventDefault
@@ -996,6 +1014,11 @@ impl AppController {
             return;
         }
 
+        let login_user = self
+            .sessions
+            .get(&session_id)
+            .map(|session| session.username.clone())
+            .unwrap_or_default();
         let total = local_paths.len();
         log::info!("拖放队列属于会话 {session_id:?}，准备显示传输窗口");
         let window = match &self.transfer_window {
@@ -1048,6 +1071,8 @@ impl AppController {
         window.set_speed_text("0 B/s".into());
         window.set_progress(0.0);
         window.set_finished(false);
+        self.transfer_target = "服务器主目录".into();
+        window.set_error_text("".into());
         window.set_status_text("正在准备传输…".into());
         window.set_queue_text(format!("共 {total} 个文件 · 同名文件不会覆盖").into());
         if let Err(error) = window.show() {
@@ -1066,6 +1091,26 @@ impl AppController {
             let mut uploaded = 0_usize;
             let mut failed = Vec::<String>::new();
             let mut cancelled = false;
+
+            // 查询终端目录依赖 tokio 定时器，必须在 tokio 运行时中执行，不能在 Slint UI 线程直接 await。
+            let (directory_sender, directory_receiver) = tokio::sync::oneshot::channel();
+            let directory_ssh = ssh.clone();
+            runtime.spawn(async move {
+                let directory = match directory_ssh.get().await {
+                    Some(handle) => sftp::shell_working_directory(&handle)
+                        .await
+                        .unwrap_or_else(|| ".".into()),
+                    None => ".".into(),
+                };
+                let _ = directory_sender.send(directory);
+            });
+            let remote_directory = directory_receiver.await.unwrap_or_else(|_| ".".into());
+            let target = if remote_directory == "." {
+                "服务器主目录".to_owned()
+            } else {
+                remote_directory.clone()
+            };
+            log::info!("拖放上传目标目录：{target}");
 
             for (index, local_path) in local_paths.into_iter().enumerate() {
                 if cancel.load(Ordering::Relaxed) {
@@ -1089,22 +1134,25 @@ impl AppController {
                     total,
                     name: file_name.clone(),
                     size: file_size,
+                    target: target.clone(),
                 });
 
                 let Some(handle) = ssh.get().await else {
                     failed.push(format!("{file_name}：SSH 尚未连接"));
                     continue;
                 };
-                let remote_path = match sftp::default_upload_remote_path(".", &local_path) {
-                    Ok(path) => path,
-                    Err(error) => {
-                        failed.push(format!("{file_name}：{error}"));
-                        continue;
-                    }
-                };
+                let remote_path =
+                    match sftp::default_upload_remote_path(&remote_directory, &local_path) {
+                        Ok(path) => path,
+                        Err(error) => {
+                            failed.push(format!("{file_name}：{error}"));
+                            continue;
+                        }
+                    };
                 let task_cancel = cancel.clone();
                 let progress_sender = update_sender.clone();
                 let task_path = local_path.clone();
+                let task_user = login_user.clone();
                 let result = runtime
                     .spawn(async move {
                         let mut last_time = std::time::Instant::now();
@@ -1113,6 +1161,7 @@ impl AppController {
                             &handle,
                             &task_path,
                             &remote_path,
+                            &task_user,
                             &task_cancel,
                             move |transferred| {
                                 let now = std::time::Instant::now();
@@ -1181,8 +1230,10 @@ impl AppController {
                 total,
                 name,
                 size,
+                target,
             } => {
                 self.transfer_file_size = size;
+                self.transfer_target = target.clone();
                 window.set_file_name(name.clone().into());
                 window.set_file_size(format_bytes(size).into());
                 window.set_transferred_size("0 B".into());
@@ -1191,7 +1242,7 @@ impl AppController {
                 window.set_finished(false);
                 window.set_status_text(format!("正在上传 {name}").into());
                 window.set_queue_text(
-                    format!("第 {index} 个，共 {total} 个 · 目标：服务器主目录").into(),
+                    format!("第 {index} 个，共 {total} 个 · 目标：{target}").into(),
                 );
                 if self.active == self.transfer_session {
                     self.window
@@ -1228,15 +1279,19 @@ impl AppController {
                     format!("成功 {uploaded} 个，失败 {} 个", failed.len())
                 };
                 window.set_status_text(summary.clone().into());
-                window.set_queue_text("目标：服务器登录主目录 · 同名文件不会覆盖".into());
+                window.set_error_text(if failed.is_empty() {
+                    "".into()
+                } else {
+                    failed.join("\n").into()
+                });
+                window.set_queue_text(
+                    format!("目标：{} · 同名文件不会覆盖", self.transfer_target).into(),
+                );
                 if self.active == self.transfer_session {
                     self.window.set_transfer_text(summary.into());
                 }
                 for failure in &failed {
                     log::warn!("拖放上传失败：{failure}");
-                }
-                if !failed.is_empty() {
-                    self.window.set_notice_text(failed.join("；").into());
                 }
                 let close_when_done = window.get_close_when_done();
                 if failed.is_empty() && !cancelled && close_when_done {
@@ -1252,6 +1307,79 @@ impl AppController {
             if let Some(window) = &self.transfer_window {
                 window.set_status_text("正在取消，并清理本次未完成的文件…".into());
             }
+        }
+    }
+
+    fn show_about_window(&mut self) {
+        if let Some((window, _, _)) = &self.about_window {
+            let _ = window.show();
+            return;
+        }
+        let window = match AboutWindow::new() {
+            Ok(window) => window,
+            Err(error) => {
+                log::error!("创建关于窗口失败：{error}");
+                return;
+            }
+        };
+        window.set_show_icon(true);
+        window.set_app_icon(self.window.get_window_icon());
+        window.set_app_name("RustTerm".into());
+        window.set_app_version(format!("版本 {}", env!("CARGO_PKG_VERSION")).into());
+        window.set_app_description("基于 Slint 的 SSH 终端工具".into());
+        window.set_copyright("Copyright © 2026 RustTerm".into());
+        window.set_license_name("GPL-3.0-only".into());
+        window.set_project_url(self.window.get_project_url());
+        let weak_close = self.app_weak.clone().unwrap_or_default();
+        window.on_close_requested(move || {
+            if let Some(app) = weak_close.upgrade() {
+                app.borrow_mut().hide_about_window();
+            }
+        });
+        window.on_open_url(|url| {
+            log::info!("打开外部链接：{url}");
+            if let Err(error) = webbrowser::open(url.as_str()) {
+                log::warn!("打开链接失败：{error}");
+            }
+        });
+        let weak_native = self.app_weak.clone().unwrap_or_default();
+        window.window().on_close_requested(move || {
+            if let Some(app) = weak_native.upgrade() {
+                app.borrow_mut().hide_about_window();
+            }
+            slint::CloseRequestResponse::HideWindow
+        });
+        let chrome = slint_ui_kit::install_dialog_titlebar(window.window(), 40.0, 46.0);
+        if let Err(error) = window.show() {
+            log::error!("显示关于窗口失败：{error}");
+            return;
+        }
+        let mut modal = slint_ui_kit::attach_modal(window.window(), self.window.window());
+        let flash_window = window.as_weak();
+        modal.set_outside_click_handler(move || {
+            log::info!("模态弹窗收到外部点击，闪烁提示");
+            if let Some(window) = flash_window.upgrade() {
+                flash_about_window_pulse(&window, 2);
+            }
+        });
+        self.about_window = Some((window, chrome, modal));
+        let weak_retry = self.app_weak.clone().unwrap_or_default();
+        slint::Timer::single_shot(Duration::from_millis(50), move || {
+            if let Some(app) = weak_retry.upgrade() {
+                app.borrow_mut().activate_about_modal();
+            }
+        });
+    }
+
+    fn activate_about_modal(&mut self) {
+        if let Some((window, _, modal)) = self.about_window.as_mut() {
+            modal.attach_dialog(window.window());
+        }
+    }
+
+    fn hide_about_window(&mut self) {
+        if let Some((window, _chrome, _modal)) = self.about_window.take() {
+            let _ = window.hide();
         }
     }
 
@@ -1326,6 +1454,11 @@ impl AppController {
         let Some((session_id, ssh)) = self.active_ssh() else {
             return;
         };
+        let login_user = self
+            .sessions
+            .get(&session_id)
+            .map(|session| session.username.clone())
+            .unwrap_or_default();
         let remote_directory = self
             .sftp_window
             .as_ref()
@@ -1367,7 +1500,9 @@ impl AppController {
             let (sender, receiver) = tokio::sync::oneshot::channel();
             runtime.spawn(async move {
                 let result = match ssh.get().await {
-                    Some(handle) => sftp::upload(&handle, &local_path, &remote_path, |_| {}).await,
+                    Some(handle) => {
+                        sftp::upload(&handle, &local_path, &remote_path, &login_user, |_| {}).await
+                    }
                     None => Err(crate::error::AppError::Sftp("SSH 尚未连接".into())),
                 };
                 let _ = sender.send(result);
@@ -1746,4 +1881,24 @@ fn format_bytes(bytes: u64) -> String {
 fn measure_cell_width() -> f32 {
     // Cascadia Mono 13px 的 advance width 约为 7.8px；避免在 UI 线程做字体栅格化。
     7.8
+}
+
+fn flash_about_window_pulse(window: &AboutWindow, remaining: u8) {
+    if remaining == 0 {
+        window.set_attention_flash(false);
+        return;
+    }
+    window.set_attention_flash(true);
+    let weak = window.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(120), move || {
+        if let Some(window) = weak.upgrade() {
+            window.set_attention_flash(false);
+            let next = window.as_weak();
+            slint::Timer::single_shot(Duration::from_millis(90), move || {
+                if let Some(window) = next.upgrade() {
+                    flash_about_window_pulse(&window, remaining - 1);
+                }
+            });
+        }
+    });
 }

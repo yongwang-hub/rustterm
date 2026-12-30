@@ -1,4 +1,6 @@
 import { ListView } from "std-widgets.slint";
+import { AboutWindow, TitleBar } from "@ui-kit";
+export { AboutWindow }
 
 export struct TerminalSegment {
     column: int,
@@ -179,9 +181,13 @@ component DarkButton inherits Rectangle {
 export component MainWindow inherits Window {
     title: root.window-title;
     icon: root.window-icon;
+    no-frame: true;
+    resize-border-width: 6px;
     in property <string> window-title: "RustTerm";
     /// 由 Rust 侧注入的窗口图标（见 src/icon.rs）。
     in property <image> window-icon;
+    in-out property <bool> window-maximized: false;
+    out property <length> titlebar-controls-width: titlebar.controls-width;
     preferred-width: 1180px;
     preferred-height: 760px;
     min-width: 720px;
@@ -222,6 +228,7 @@ export component MainWindow inherits Window {
     in property <string> form-error: "";
 
     in-out property <bool> quit-dialog-visible: false;
+    in property <string> project-url: "";
     in property <bool> host-key-dialog-visible: false;
     in property <string> host-key-title: "";
     in property <string> host-key-fingerprint: "";
@@ -231,6 +238,9 @@ export component MainWindow inherits Window {
     in property <string> transfer-text: "";
 
     callback new-session-requested();
+    callback minimize-window-requested();
+    callback maximize-window-requested();
+    callback close-window-requested();
     callback reconnect-requested(int);
     callback cancel-reconnect-requested(int);
     callback sftp-requested();
@@ -242,6 +252,7 @@ export component MainWindow inherits Window {
     callback submit-connection();
     callback cancel-connection();
     callback open-log-directory();
+    callback about-requested();
     callback confirm-quit();
     callback host-key-decision(int);
     callback terminal-key(string, bool, bool, bool);
@@ -266,6 +277,16 @@ export component MainWindow inherits Window {
             width: 100%;
             height: 100%;
             spacing: 0px;
+
+            titlebar := TitleBar {
+                title: root.window-title;
+                show-icon: true;
+                icon: root.window-icon;
+                maximized: root.window-maximized;
+                minimize-requested => { root.minimize-window-requested(); }
+                maximize-requested => { root.maximize-window-requested(); }
+                close-requested => { root.close-window-requested(); }
+            }
 
             Rectangle {
                 vertical-stretch: 1;
@@ -375,12 +396,13 @@ export component MainWindow inherits Window {
                                         y: 2px;
                                         border-radius: 3px;
                                         background: parent.has-hover ? #3b4a55 : transparent;
-                                        Text {
-                                            text: "✎";
-                                            color: #c4ced5;
-                                            font-size: 12px;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
+                                        Path {
+                                            x: 3px;
+                                            y: 3px;
+                                            width: 10px;
+                                            height: 10px;
+                                            commands: "M 1 9 L 1.8 6.6 L 6.8 1.6 L 8.4 3.2 L 3.4 8.2 Z";
+                                            fill: #c4ced5;
                                         }
                                     }
                                 }
@@ -417,6 +439,27 @@ export component MainWindow inherits Window {
                             color: #65747f;
                             font-size: 10px;
                             horizontal-alignment: center;
+                        }
+
+                        Rectangle {
+                            height: 28px;
+                            border-radius: 5px;
+                            background: about-touch.has-hover ? #1a242c : transparent;
+
+                            Text {
+                                text: "关于 RustTerm";
+                                color: #8fa0ac;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            about-touch := TouchArea {
+                                width: 100%;
+                                height: 100%;
+                                mouse-cursor: pointer;
+                                clicked => { root.about-requested(); }
+                            }
                         }
                     }
                 }
@@ -954,15 +997,16 @@ export component MainWindow inherits Window {
                 }
             }
         }
+
     }
 }
 
 export component TransferWindow inherits Window {
-    title: "文件传输";
-    preferred-width: 560px;
-    preferred-height: 390px;
-    min-width: 480px;
-    min-height: 350px;
+    title: "文件传输 - 通过 SFTP 上传文件";
+    preferred-width: 640px;
+    preferred-height: 440px;
+    min-width: 520px;
+    min-height: 380px;
     background: #0b0f13;
     default-font-family: "Microsoft YaHei UI";
     default-font-size: 13px;
@@ -972,6 +1016,7 @@ export component TransferWindow inherits Window {
     in property <string> transferred-size: "0 B";
     in property <string> speed-text: "0 B/s";
     in property <string> status-text: "正在准备传输…";
+    in property <string> error-text: "";
     in property <float> progress: 0;
     in property <string> queue-text: "";
     in property <bool> finished: false;
@@ -989,7 +1034,7 @@ export component TransferWindow inherits Window {
             spacing: 15px;
 
             HorizontalLayout {
-                height: 54px;
+                alignment: start;
                 spacing: 18px;
                 Rectangle {
                     width: 44px;
@@ -1000,8 +1045,14 @@ export component TransferWindow inherits Window {
                 }
                 VerticalLayout {
                     spacing: 4px;
-                    Text { text: "用 SFTP 发送到服务器主目录"; color: #e4edf3; font-size: 17px; font-weight: 700; }
+                    horizontal-stretch: 1;
                     Text { text: root.queue-text; color: #8fa0ac; font-size: 12px; }
+                    if (root.error-text != "") : Text {
+                        text: root.error-text;
+                        color: #f0a0a0;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
                 }
             }
 

@@ -4930,8 +4930,10 @@ dependencies = [
  "simplelog",
  "slint",
  "slint-build",
+ "slint-ui-kit",
  "thiserror 2.0.23",
  "tokio",
+ "webbrowser",
 ]
 
 [[package]]
@@ -5356,6 +5358,14 @@ dependencies = [
  "proc-macro2",
  "quote",
  "spin_on",
+]
+
+[[package]]
+name = "slint-ui-kit"
+version = "0.1.0"
+dependencies = [
+ "raw-window-handle",
+ "slint",
 ]
 
 [[package]]
@@ -6511,9 +6521,9 @@ dependencies = [
 
 [[package]]
 name = "webbrowser"
-version = "1.2.8"
+version = "1.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13b31216ad837f3f4062538be333d8431d37c11832ef86924a3d0ad50defdc2f"
+checksum = "8c39686b80869b46f4aae7bbd53eaf12c035e30dbc4b4f0840eb94241655f26e"
 dependencies = [
  "jni",
  "log",

@@ -3,6 +3,7 @@ name = "rustterm"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
+license = "GPL-3.0-only"
 
 [dependencies]
 slint = { version = "=1.19.1", default-features = false, features = [
@@ -50,6 +51,8 @@ log = "=0.4.35"
 simplelog = "=0.12.2"
 arboard = { version = "=3.7.0", default-features = false, features = ["windows-sys"] }
 rfd = "=0.18.0"
+webbrowser = "=1.2.9"
+slint-ui-kit = { path = "../slint-ui-kit/crates/slint-ui-kit" }
 
 [build-dependencies]
 slint-build = "=1.19.1"
